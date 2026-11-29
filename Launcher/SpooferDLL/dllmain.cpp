@@ -96,7 +96,6 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
     if (g_UseVkd3d && g_Vkd3dModule) {
         auto vkd3dCreate = (PFN_D3D12CreateDevice)GetProcAddress(g_Vkd3dModule, "D3D12CreateDevice");
         if (vkd3dCreate) {
-            // Pass nullptr for pAdapter so vkd3d-proton picks the primary Vulkan GPU directly without needing DXVK dxgi.dll
             HRESULT hrVk = vkd3dCreate(nullptr, D3D_FEATURE_LEVEL_11_0, riid, ppDevice);
             if (SUCCEEDED(hrVk)) {
                 Log("[HOOK] D3D12CreateDevice -> vkd3d-proton (Vulkan 1.3) SUCCEEDED!");
@@ -110,7 +109,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
                 }
                 return hrVk;
             }
-            Log("[WARN] vkd3d-proton D3D12CreateDevice failed, falling back to Native DX12...");
+            Log("[WARN] vkd3d-proton returned error, falling back to Native DX12...");
         }
     }
 
@@ -167,13 +166,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                 SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_2");
                 SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_upload_hvv");
                 std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
-                SetDllDirectoryW(vkd3dDir.c_str());
-                g_Vkd3dModule = LoadLibraryW((vkd3dDir + L"\\d3d12.dll").c_str());
-                if (!g_Vkd3dModule) Log("[ERROR] Missing vkd3d\\d3d12.dll!");
+                g_Vkd3dModule = LoadLibraryExW((vkd3dDir + L"\\d3d12.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+                if (!g_Vkd3dModule) Log("[ERROR] Failed to load vkd3d\\d3d12.dll!");
             }
         }
 
-        Log("=== SpooferDLL v0.3.4 (Direct Vulkan Adapter + Auto-Fallback) Attached ===");
+        Log("=== SpooferDLL v0.3.5 Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
