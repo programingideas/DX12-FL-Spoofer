@@ -23,6 +23,7 @@ PFN_LoadLibraryW orig_LoadLibraryW = nullptr;
 
 bool g_UseVkd3d = false;
 HMODULE g_Vkd3dModule = nullptr;
+HMODULE g_DxvkDxgiModule = nullptr;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -114,7 +115,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         auto vkd3dCreate = (PFN_D3D12CreateDevice)GetProcAddress(g_Vkd3dModule, "D3D12CreateDevice");
         if (vkd3dCreate) {
             targetCreateDevice = vkd3dCreate;
-            actualLevel = MinimumFeatureLevel; // vkd3d-proton forced to 12_2 via VKD3D_FEATURE_LEVEL=12_2
+            actualLevel = MinimumFeatureLevel;
             Log("[HOOK] Routing D3D12CreateDevice -> vkd3d-proton (FL 12_2 / Vulkan 1.3)");
         }
     }
@@ -132,24 +133,32 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
     return hr;
 }
 
-bool IsD3D12Dll(LPCWSTR lpLibFileName) {
+bool IsTargetDll(LPCWSTR lpLibFileName, const wchar_t* lowerName, const wchar_t* upperName) {
     if (!lpLibFileName) return false;
     std::wstring lib(lpLibFileName);
-    return (lib.find(L"d3d12.dll") != std::wstring::npos || lib.find(L"D3D12.dll") != std::wstring::npos);
+    return (lib.find(lowerName) != std::wstring::npos || lib.find(upperName) != std::wstring::npos);
 }
 
 HMODULE WINAPI hooked_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
-    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) {
-        Log("[HOOK] LoadLibraryExW: Intercepted d3d12.dll -> Returning vkd3d-proton handle");
-        return g_Vkd3dModule;
+    if (g_UseVkd3d) {
+        if (g_Vkd3dModule && IsTargetDll(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) {
+            return g_Vkd3dModule;
+        }
+        if (g_DxvkDxgiModule && IsTargetDll(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) {
+            return g_DxvkDxgiModule;
+        }
     }
     return orig_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
 }
 
 HMODULE WINAPI hooked_LoadLibraryW(LPCWSTR lpLibFileName) {
-    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) {
-        Log("[HOOK] LoadLibraryW: Intercepted d3d12.dll -> Returning vkd3d-proton handle");
-        return g_Vkd3dModule;
+    if (g_UseVkd3d) {
+        if (g_Vkd3dModule && IsTargetDll(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) {
+            return g_Vkd3dModule;
+        }
+        if (g_DxvkDxgiModule && IsTargetDll(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) {
+            return g_DxvkDxgiModule;
+        }
     }
     return orig_LoadLibraryW(lpLibFileName);
 }
@@ -169,20 +178,24 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             envBuf.resize(envLen);
             if (envBuf == L"1") {
                 g_UseVkd3d = true;
-                // Force vkd3d-proton to always report DX12 Ultimate (12_2) on Vulkan 1.3
                 SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_2");
                 SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_upload_hvv");
                 std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
                 SetDllDirectoryW(vkd3dDir.c_str());
-                std::wstring vkd3dPath = vkd3dDir + L"\\d3d12.dll";
-                g_Vkd3dModule = LoadLibraryW(vkd3dPath.c_str());
+
+                g_DxvkDxgiModule = LoadLibraryW((vkd3dDir + L"\\dxgi.dll").c_str());
+                g_Vkd3dModule = LoadLibraryW((vkd3dDir + L"\\d3d12.dll").c_str());
+
+                if (!g_DxvkDxgiModule) {
+                    Log("[WARN] vkd3d\\dxgi.dll (from DXVK) not found! vkd3d-proton requires DXVK's dxgi.dll on Windows.");
+                }
                 if (!g_Vkd3dModule) {
-                    Log("[ERROR] Failed to load vkd3d\\d3d12.dll! Make sure d3d12.dll and d3d12core.dll are in vkd3d\\");
+                    Log("[ERROR] Failed to load vkd3d\\d3d12.dll!");
                 }
             }
         }
 
-        Log("=== SpooferDLL v0.3.1 (DX12 Ultimate + vkd3d 12_2) Attached ===");
+        Log("=== SpooferDLL v0.3.2 (DX12 Ultimate + DXVK/vkd3d Bridge) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
