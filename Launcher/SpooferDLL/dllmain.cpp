@@ -32,7 +32,6 @@ void Log(const std::string& msg) {
     }
 }
 
-// Probe the highest Feature Level the physical GPU actually supports (12_1 -> 12_0 -> 11_0)
 D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
     if (SUCCEEDED(orig_D3D12CreateDevice(pAdapter, D3D_FEATURE_LEVEL_12_1, __uuidof(ID3D12Device), nullptr))) {
         return D3D_FEATURE_LEVEL_12_1;
@@ -50,7 +49,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
 
-    // 1. Spoof Feature Levels up to 12_2 (DX12 Ultimate) for Maxwell (11_0), Polaris (12_0), and Pascal/Turing (12_1)
     if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_FEATURE_LEVELS) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
         if (pLevels->MaxSupportedFeatureLevel < D3D_FEATURE_LEVEL_12_2) {
@@ -58,7 +56,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
             Log("[HOOK] CheckFeatureSupport: Spoofed MaxSupportedFeatureLevel -> 12_2 (DX12 Ultimate)");
         }
     }
-    // 2. Spoof Resource Binding Tier 3 (Bindless Textures)
     else if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_D3D12_OPTIONS) {
         auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
         if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) {
@@ -66,7 +63,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
             Log("[HOOK] CheckFeatureSupport: Spoofed ResourceBindingTier -> Tier 3");
         }
     }
-    // 3. Spoof Raytracing Tier 1.1 (Bypasses hardcoded RT startup gates like DOOM Dark Ages / Gears E-Day)
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS5) {
         auto* pOpts5 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5*>(pFeatureSupportData);
         if (FAILED(hr) || pOpts5->RaytracingTier < D3D12_RAYTRACING_TIER_1_1) {
@@ -75,7 +71,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
             Log("[HOOK] CheckFeatureSupport: Spoofed RaytracingTier -> Tier 1.1");
         }
     }
-    // 4. Spoof Mesh Shader Tier 1 (Bypasses DX12 Ultimate Mesh Shader gates)
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS7) {
         auto* pOpts7 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7*>(pFeatureSupportData);
         if (FAILED(hr) || pOpts7->MeshShaderTier < D3D12_MESH_SHADER_TIER_1) {
@@ -84,7 +79,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
             Log("[HOOK] CheckFeatureSupport: Spoofed MeshShaderTier -> Tier 1");
         }
     }
-    // 5. Spoof Shader Model 6.6
     else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
         auto* pSM = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
         D3D_SHADER_MODEL targetSM = static_cast<D3D_SHADER_MODEL>(0x66);
@@ -120,8 +114,8 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         auto vkd3dCreate = (PFN_D3D12CreateDevice)GetProcAddress(g_Vkd3dModule, "D3D12CreateDevice");
         if (vkd3dCreate) {
             targetCreateDevice = vkd3dCreate;
-            actualLevel = MinimumFeatureLevel;
-            Log("[HOOK] Routing D3D12CreateDevice -> vkd3d-proton (Vulkan 1.3)");
+            actualLevel = MinimumFeatureLevel; // vkd3d-proton forced to 12_2 via VKD3D_FEATURE_LEVEL=12_2
+            Log("[HOOK] Routing D3D12CreateDevice -> vkd3d-proton (FL 12_2 / Vulkan 1.3)");
         }
     }
 
@@ -175,12 +169,20 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             envBuf.resize(envLen);
             if (envBuf == L"1") {
                 g_UseVkd3d = true;
-                std::wstring vkd3dPath = g_SpooferDir + L"\\vkd3d\\d3d12.dll";
+                // Force vkd3d-proton to always report DX12 Ultimate (12_2) on Vulkan 1.3
+                SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_2");
+                SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_upload_hvv");
+                std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
+                SetDllDirectoryW(vkd3dDir.c_str());
+                std::wstring vkd3dPath = vkd3dDir + L"\\d3d12.dll";
                 g_Vkd3dModule = LoadLibraryW(vkd3dPath.c_str());
+                if (!g_Vkd3dModule) {
+                    Log("[ERROR] Failed to load vkd3d\\d3d12.dll! Make sure d3d12.dll and d3d12core.dll are in vkd3d\\");
+                }
             }
         }
 
-        Log("=== SpooferDLL v0.3 (DX12 Ultimate Edition) Attached ===");
+        Log("=== SpooferDLL v0.3.1 (DX12 Ultimate + vkd3d 12_2) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
