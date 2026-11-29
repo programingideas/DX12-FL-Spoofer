@@ -6,7 +6,6 @@
 #include "MinHook.h"
 
 #pragma comment(lib, "d3d12.lib")
-#pragma comment(lib, "dxgi.lib")
 
 #ifndef D3D_FEATURE_LEVEL_12_2
 #define D3D_FEATURE_LEVEL_12_2 ((D3D_FEATURE_LEVEL)0xc200)
@@ -14,23 +13,16 @@
 
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
-typedef HRESULT(WINAPI* PFN_CreateDXGIFactory)(REFIID, void**);
-typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
-typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HMODULE(WINAPI* PFN_LoadLibraryExW)(LPCWSTR, HANDLE, DWORD);
 typedef HMODULE(WINAPI* PFN_LoadLibraryW)(LPCWSTR);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
-PFN_CreateDXGIFactory orig_CreateDXGIFactory = nullptr;
-PFN_CreateDXGIFactory1 orig_CreateDXGIFactory1 = nullptr;
-PFN_CreateDXGIFactory2 orig_CreateDXGIFactory2 = nullptr;
 PFN_LoadLibraryExW orig_LoadLibraryExW = nullptr;
 PFN_LoadLibraryW orig_LoadLibraryW = nullptr;
 
 bool g_UseVkd3d = false;
 HMODULE g_Vkd3dModule = nullptr;
-HMODULE g_DxvkDxgiModule = nullptr;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -98,62 +90,37 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     }
     return hr;
 }
-HRESULT WINAPI hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-    if (g_UseVkd3d && g_DxvkDxgiModule) {
-        auto fn = (PFN_CreateDXGIFactory)GetProcAddress(g_DxvkDxgiModule, "CreateDXGIFactory");
-        if (fn) {
-            Log("[HOOK] Routing CreateDXGIFactory -> DXVK dxgi.dll");
-            return fn(riid, ppFactory);
-        }
-    }
-    return orig_CreateDXGIFactory(riid, ppFactory);
-}
-
-HRESULT WINAPI hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    if (g_UseVkd3d && g_DxvkDxgiModule) {
-        auto fn = (PFN_CreateDXGIFactory1)GetProcAddress(g_DxvkDxgiModule, "CreateDXGIFactory1");
-        if (fn) {
-            Log("[HOOK] Routing CreateDXGIFactory1 -> DXVK dxgi.dll");
-            return fn(riid, ppFactory);
-        }
-    }
-    return orig_CreateDXGIFactory1(riid, ppFactory);
-}
-
-HRESULT WINAPI hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
-    if (g_UseVkd3d && g_DxvkDxgiModule) {
-        auto fn = (PFN_CreateDXGIFactory2)GetProcAddress(g_DxvkDxgiModule, "CreateDXGIFactory2");
-        if (fn) {
-            Log("[HOOK] Routing CreateDXGIFactory2 -> DXVK dxgi.dll");
-            return fn(Flags, riid, ppFactory);
-        }
-    }
-    return orig_CreateDXGIFactory2(Flags, riid, ppFactory);
-}
-
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
     D3D_FEATURE_LEVEL actualLevel = MinimumFeatureLevel;
-
-    if (!g_UseVkd3d) {
-        D3D_FEATURE_LEVEL nativeMax = DetectNativeMaxFeatureLevel(pAdapter);
-        if (MinimumFeatureLevel > nativeMax) {
-            actualLevel = nativeMax;
-            Log("[HOOK] D3D12CreateDevice: Downgraded request to native GPU max FL");
-        }
-    }
-
-    PFN_D3D12CreateDevice targetCreateDevice = orig_D3D12CreateDevice;
 
     if (g_UseVkd3d && g_Vkd3dModule) {
         auto vkd3dCreate = (PFN_D3D12CreateDevice)GetProcAddress(g_Vkd3dModule, "D3D12CreateDevice");
         if (vkd3dCreate) {
-            targetCreateDevice = vkd3dCreate;
-            actualLevel = MinimumFeatureLevel;
-            Log("[HOOK] Routing D3D12CreateDevice -> vkd3d-proton (FL 12_2 / Vulkan 1.3)");
+            // Pass nullptr for pAdapter so vkd3d-proton picks the primary Vulkan GPU directly without needing DXVK dxgi.dll
+            HRESULT hrVk = vkd3dCreate(nullptr, D3D_FEATURE_LEVEL_11_0, riid, ppDevice);
+            if (SUCCEEDED(hrVk)) {
+                Log("[HOOK] D3D12CreateDevice -> vkd3d-proton (Vulkan 1.3) SUCCEEDED!");
+                if (ppDevice && *ppDevice && !orig_CheckFeatureSupport) {
+                    void** vtable = *reinterpret_cast<void***>(*ppDevice);
+                    void* pCheckFeature = *(vtable + 13);
+                    if (MH_CreateHook(pCheckFeature, &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport)) == MH_OK) {
+                        MH_EnableHook(pCheckFeature);
+                        Log("[HOOK] Installed ID3D12Device::CheckFeatureSupport VTable hook");
+                    }
+                }
+                return hrVk;
+            }
+            Log("[WARN] vkd3d-proton D3D12CreateDevice failed, falling back to Native DX12...");
         }
     }
 
-    HRESULT hr = targetCreateDevice(pAdapter, actualLevel, riid, ppDevice);
+    D3D_FEATURE_LEVEL nativeMax = DetectNativeMaxFeatureLevel(pAdapter);
+    if (MinimumFeatureLevel > nativeMax) {
+        actualLevel = nativeMax;
+        Log("[HOOK] D3D12CreateDevice: Downgraded request to native GPU max FL");
+    }
+
+    HRESULT hr = orig_D3D12CreateDevice(pAdapter, actualLevel, riid, ppDevice);
 
     if (SUCCEEDED(hr) && ppDevice && *ppDevice && !orig_CheckFeatureSupport) {
         void** vtable = *reinterpret_cast<void***>(*ppDevice);
@@ -166,25 +133,19 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
     return hr;
 }
 
-bool IsTargetDll(LPCWSTR lpLibFileName, const wchar_t* lowerName, const wchar_t* upperName) {
+bool IsD3D12Dll(LPCWSTR lpLibFileName) {
     if (!lpLibFileName) return false;
     std::wstring lib(lpLibFileName);
-    return (lib.find(lowerName) != std::wstring::npos || lib.find(upperName) != std::wstring::npos);
+    return (lib.find(L"d3d12.dll") != std::wstring::npos || lib.find(L"D3D12.dll") != std::wstring::npos);
 }
 
 HMODULE WINAPI hooked_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
-    if (g_UseVkd3d) {
-        if (g_Vkd3dModule && IsTargetDll(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) return g_Vkd3dModule;
-        if (g_DxvkDxgiModule && IsTargetDll(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) return g_DxvkDxgiModule;
-    }
+    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) return g_Vkd3dModule;
     return orig_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
 }
 
 HMODULE WINAPI hooked_LoadLibraryW(LPCWSTR lpLibFileName) {
-    if (g_UseVkd3d) {
-        if (g_Vkd3dModule && IsTargetDll(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) return g_Vkd3dModule;
-        if (g_DxvkDxgiModule && IsTargetDll(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) return g_DxvkDxgiModule;
-    }
+    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) return g_Vkd3dModule;
     return orig_LoadLibraryW(lpLibFileName);
 }
 
@@ -207,25 +168,17 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                 SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_upload_hvv");
                 std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
                 SetDllDirectoryW(vkd3dDir.c_str());
-                g_DxvkDxgiModule = LoadLibraryW((vkd3dDir + L"\\dxgi.dll").c_str());
                 g_Vkd3dModule = LoadLibraryW((vkd3dDir + L"\\d3d12.dll").c_str());
-                if (!g_DxvkDxgiModule) Log("[ERROR] Missing vkd3d\\dxgi.dll from DXVK!");
-                if (!g_Vkd3dModule) Log("[ERROR] Missing vkd3d\\d3d12.dll from vkd3d-proton!");
+                if (!g_Vkd3dModule) Log("[ERROR] Missing vkd3d\\d3d12.dll!");
             }
         }
 
-        Log("=== SpooferDLL v0.3.3 Attached ===");
+        Log("=== SpooferDLL v0.3.4 (Direct Vulkan Adapter + Auto-Fallback) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
-            }
-            HMODULE hDxgi = LoadLibraryW(L"dxgi.dll");
-            if (hDxgi) {
-                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory"), &hooked_CreateDXGIFactory, reinterpret_cast<void**>(&orig_CreateDXGIFactory));
-                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory1"), &hooked_CreateDXGIFactory1, reinterpret_cast<void**>(&orig_CreateDXGIFactory1));
-                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory2"), &hooked_CreateDXGIFactory2, reinterpret_cast<void**>(&orig_CreateDXGIFactory2));
             }
             MH_CreateHookApi(L"kernelbase.dll", "LoadLibraryExW", &hooked_LoadLibraryExW, reinterpret_cast<void**>(&orig_LoadLibraryExW));
             MH_CreateHookApi(L"kernelbase.dll", "LoadLibraryW", &hooked_LoadLibraryW, reinterpret_cast<void**>(&orig_LoadLibraryW));
