@@ -34,13 +34,12 @@ void Log(const std::string& msg) {
     }
 }
 
-// Safely load vkd3d-proton OUTSIDE DllMain so Windows Loader Lock never crashes Vulkan initialization
 void EnsureVkd3dLoaded() {
     if (g_Vkd3dLoaded || !g_UseVkd3d) return;
     g_Vkd3dLoaded = true;
 
     SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_2");
-    SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_upload_hvv");
+    SetEnvironmentVariableW(L"VKD3D_CONFIG", L"dxr,no_upload_hvv");
     std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
 
     g_Vkd3dCoreModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12core.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -70,11 +69,14 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
 
+    // Mode 1 (Native DX12): Spoof 12_1 (no fake RT/Mesh so engine takes safe rasterized fallback!)
+    // Mode 2 (vkd3d Vulkan): Spoof full 12_2 + RT + Mesh Shaders
     if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_FEATURE_LEVELS) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
-        if (pLevels->MaxSupportedFeatureLevel < D3D_FEATURE_LEVEL_12_2) {
-            pLevels->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_2;
-            Log("[HOOK] CheckFeatureSupport: Spoofed MaxSupportedFeatureLevel -> 12_2");
+        D3D_FEATURE_LEVEL targetFL = g_UseVkd3d ? D3D_FEATURE_LEVEL_12_2 : D3D_FEATURE_LEVEL_12_1;
+        if (pLevels->MaxSupportedFeatureLevel < targetFL) {
+            pLevels->MaxSupportedFeatureLevel = targetFL;
+            Log(g_UseVkd3d ? "[HOOK] CheckFeatureSupport: Spoofed FL -> 12_2 (vkd3d)" : "[HOOK] CheckFeatureSupport: Spoofed FL -> 12_1 (Native Safe Raster)");
         }
     }
     else if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_D3D12_OPTIONS) {
@@ -91,20 +93,20 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
             Log("[HOOK] CheckFeatureSupport: Spoofed WaveOps -> TRUE");
         }
     }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS5) {
+    else if (g_UseVkd3d && Feature == D3D12_FEATURE_D3D12_OPTIONS5) {
         auto* pOpts5 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5*>(pFeatureSupportData);
         if (FAILED(hr) || pOpts5->RaytracingTier < D3D12_RAYTRACING_TIER_1_1) {
             pOpts5->RaytracingTier = D3D12_RAYTRACING_TIER_1_1;
             hr = S_OK;
-            Log("[HOOK] CheckFeatureSupport: Spoofed RaytracingTier -> Tier 1.1");
+            Log("[HOOK] CheckFeatureSupport: Spoofed RaytracingTier -> Tier 1.1 (vkd3d)");
         }
     }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS7) {
+    else if (g_UseVkd3d && Feature == D3D12_FEATURE_D3D12_OPTIONS7) {
         auto* pOpts7 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7*>(pFeatureSupportData);
         if (FAILED(hr) || pOpts7->MeshShaderTier < D3D12_MESH_SHADER_TIER_1) {
             pOpts7->MeshShaderTier = D3D12_MESH_SHADER_TIER_1;
             hr = S_OK;
-            Log("[HOOK] CheckFeatureSupport: Spoofed MeshShaderTier -> Tier 1");
+            Log("[HOOK] CheckFeatureSupport: Spoofed MeshShaderTier -> Tier 1 (vkd3d)");
         }
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS12) {
@@ -223,7 +225,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             }
         }
 
-        Log("=== SpooferDLL v0.4.1 (Loader-Lock Safe vkd3d + RE9 Spoof) Attached ===");
+        Log("=== SpooferDLL v0.4.2 (Mode 1 Safe 12_1 Raster / Mode 2 Full 12_2 vkd3d) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
