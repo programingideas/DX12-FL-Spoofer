@@ -52,7 +52,6 @@ void EnsureVkd3dLoaded() {
     SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv");
     std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
 
-    // Optional Windows-patched vkd3d dxgi.dll (if user dropped it in vkd3d\)
     g_Vkd3dDxgiModule = orig_LoadLibraryExW((vkd3dDir + L"\\dxgi.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     g_Vkd3dCoreModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12core.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     g_Vkd3dModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -64,7 +63,6 @@ void EnsureVkd3dLoaded() {
     }
 }
 
-// Intercept Agility SDK D3D12GetInterface -> Return E_NOINTERFACE in vkd3d mode so RE9 skips E_NOTIMPL and uses D3D12CreateDevice
 HRESULT WINAPI hooked_D3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug) {
     if (g_UseVkd3d) {
         Log("[HOOK] D3D12GetInterface intercepted -> Returning E_NOINTERFACE to bypass Agility SDK E_NOTIMPL");
@@ -103,7 +101,7 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
         }
     }
     else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
-        auto* pSM = static_cast<D3D_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
+        auto* pSM = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
         D3D_SHADER_MODEL targetSM = static_cast<D3D_SHADER_MODEL>(0x66);
         if (FAILED(hr) || pSM->HighestShaderModel < targetSM) {
             pSM->HighestShaderModel = targetSM;
