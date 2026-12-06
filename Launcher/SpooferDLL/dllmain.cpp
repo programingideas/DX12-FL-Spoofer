@@ -6,18 +6,27 @@
 #include "MinHook.h"
 
 #pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "dxgi.lib")
 
 #ifndef D3D_FEATURE_LEVEL_12_2
 #define D3D_FEATURE_LEVEL_12_2 ((D3D_FEATURE_LEVEL)0xc200)
 #endif
 
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_D3D12GetInterface)(REFCLSID, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
+typedef HRESULT(WINAPI* PFN_CreateDXGIFactory)(REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HMODULE(WINAPI* PFN_LoadLibraryExW)(LPCWSTR, HANDLE, DWORD);
 typedef HMODULE(WINAPI* PFN_LoadLibraryW)(LPCWSTR);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
+PFN_D3D12GetInterface orig_D3D12GetInterface = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
+PFN_CreateDXGIFactory orig_CreateDXGIFactory = nullptr;
+PFN_CreateDXGIFactory1 orig_CreateDXGIFactory1 = nullptr;
+PFN_CreateDXGIFactory2 orig_CreateDXGIFactory2 = nullptr;
 PFN_LoadLibraryExW orig_LoadLibraryExW = nullptr;
 PFN_LoadLibraryW orig_LoadLibraryW = nullptr;
 
@@ -25,8 +34,8 @@ bool g_UseVkd3d = false;
 bool g_Vkd3dLoaded = false;
 HMODULE g_Vkd3dModule = nullptr;
 HMODULE g_Vkd3dCoreModule = nullptr;
+HMODULE g_Vkd3dDxgiModule = nullptr;
 std::wstring g_SpooferDir;
-bool g_LoggedFeature[64] = { false };
 
 void Log(const std::string& msg) {
     std::ofstream logFile(g_SpooferDir + L"\\spoofer.log", std::ios::app);
@@ -43,14 +52,25 @@ void EnsureVkd3dLoaded() {
     SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv");
     std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
 
+    // Optional Windows-patched vkd3d dxgi.dll (if user dropped it in vkd3d\)
+    g_Vkd3dDxgiModule = orig_LoadLibraryExW((vkd3dDir + L"\\dxgi.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     g_Vkd3dCoreModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12core.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     g_Vkd3dModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
 
     if (g_Vkd3dModule && g_Vkd3dCoreModule) {
-        Log("[HOOK] Loaded vkd3d-proton (no_dxr / Vulkan 1.3 Raster)!");
+        Log(g_Vkd3dDxgiModule ? "[HOOK] Loaded vkd3d-proton + Windows DXGI Vulkan bridge!" : "[HOOK] Loaded vkd3d-proton (d3d12 + d3d12core)!");
     } else {
         Log("[ERROR] Failed to load vkd3d\\d3d12.dll or d3d12core.dll!");
     }
+}
+
+// Intercept Agility SDK D3D12GetInterface -> Return E_NOINTERFACE in vkd3d mode so RE9 skips E_NOTIMPL and uses D3D12CreateDevice
+HRESULT WINAPI hooked_D3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug) {
+    if (g_UseVkd3d) {
+        Log("[HOOK] D3D12GetInterface intercepted -> Returning E_NOINTERFACE to bypass Agility SDK E_NOTIMPL");
+        return E_NOINTERFACE;
+    }
+    return orig_D3D12GetInterface ? orig_D3D12GetInterface(rclsid, riid, ppvDebug) : E_NOINTERFACE;
 }
 
 D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
@@ -70,48 +90,36 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
 
-    int fid = static_cast<int>(Feature);
-    if (fid >= 0 && fid < 64 && !*(g_LoggedFeature + fid)) {
-        *(g_LoggedFeature + fid) = true;
-        Log("[CHECK] Feature ID: " + std::to_string(fid) + " | Size: " + std::to_string(FeatureSupportDataSize) + " | orig_hr: " + std::to_string(hr));
-    }
-
-    // ID 0: Only spoof ResourceBindingTier -> Tier 3 (DO NOT fake ROVs or ConservativeRasterization on Maxwell 1.0!)
     if (Feature == D3D12_FEATURE_D3D12_OPTIONS && SUCCEEDED(hr)) {
         auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
         if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) {
             pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
         }
     }
-    // ID 2: Feature Levels -> 12_1
     else if (Feature == D3D12_FEATURE_FEATURE_LEVELS && SUCCEEDED(hr)) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
         if (pLevels->MaxSupportedFeatureLevel < D3D_FEATURE_LEVEL_12_1) {
             pLevels->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_1;
         }
     }
-    // ID 7: Shader Model -> 6.6
     else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
-        auto* pSM = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
+        auto* pSM = static_cast<D3D_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
         D3D_SHADER_MODEL targetSM = static_cast<D3D_SHADER_MODEL>(0x66);
         if (FAILED(hr) || pSM->HighestShaderModel < targetSM) {
             pSM->HighestShaderModel = targetSM;
             hr = S_OK;
         }
     }
-    // ID 8: WaveOps + 32-thread Warp
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1 && SUCCEEDED(hr)) {
         auto* pOpts1 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pFeatureSupportData);
         pOpts1->WaveOps = TRUE;
         if (pOpts1->WaveLaneCountMin < 32) pOpts1->WaveLaneCountMin = 32;
         if (pOpts1->WaveLaneCountMax < 32) pOpts1->WaveLaneCountMax = 32;
     }
-    // ID 10: CastingFullyTypedFormatSupported
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS3 && SUCCEEDED(hr)) {
         auto* pOpts3 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(pFeatureSupportData);
         pOpts3->CastingFullyTypedFormatSupported = TRUE;
     }
-    // ID 11: MSAA64KB + SharedResourceTier
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS4 && SUCCEEDED(hr)) {
         auto* pOpts4 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4*>(pFeatureSupportData);
         pOpts4->MSAA64KBAlignedTextureSupported = TRUE;
@@ -119,14 +127,12 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
             pOpts4->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1;
         }
     }
-    // ID 12: Root Signature Version -> Ensure at least 1.1
     else if (Feature == D3D12_FEATURE_ROOT_SIGNATURE && SUCCEEDED(hr)) {
         auto* pRS = static_cast<D3D12_FEATURE_DATA_ROOT_SIGNATURE*>(pFeatureSupportData);
         if (pRS->HighestVersion < D3D_ROOT_SIGNATURE_VERSION_1_1) {
             pRS->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
         }
     }
-    // ID 21: Enhanced Barriers
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS12) {
         auto* pOpts12 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12*>(pFeatureSupportData);
         if (FAILED(hr) || !pOpts12->EnhancedBarriersSupported) {
@@ -136,6 +142,39 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     }
     return hr;
 }
+HRESULT WINAPI hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
+    if (g_UseVkd3d) {
+        EnsureVkd3dLoaded();
+        if (g_Vkd3dDxgiModule) {
+            auto fn = (PFN_CreateDXGIFactory)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory");
+            if (fn) return fn(riid, ppFactory);
+        }
+    }
+    return orig_CreateDXGIFactory(riid, ppFactory);
+}
+
+HRESULT WINAPI hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
+    if (g_UseVkd3d) {
+        EnsureVkd3dLoaded();
+        if (g_Vkd3dDxgiModule) {
+            auto fn = (PFN_CreateDXGIFactory1)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory1");
+            if (fn) return fn(riid, ppFactory);
+        }
+    }
+    return orig_CreateDXGIFactory1(riid, ppFactory);
+}
+
+HRESULT WINAPI hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
+    if (g_UseVkd3d) {
+        EnsureVkd3dLoaded();
+        if (g_Vkd3dDxgiModule) {
+            auto fn = (PFN_CreateDXGIFactory2)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory2");
+            if (fn) return fn(Flags, riid, ppFactory);
+        }
+    }
+    return orig_CreateDXGIFactory2(Flags, riid, ppFactory);
+}
+
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
     D3D_FEATURE_LEVEL actualLevel = MinimumFeatureLevel;
 
@@ -144,9 +183,10 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         if (g_Vkd3dModule) {
             auto vkd3dCreate = (PFN_D3D12CreateDevice)GetProcAddress(g_Vkd3dModule, "D3D12CreateDevice");
             if (vkd3dCreate) {
-                HRESULT hrVk = vkd3dCreate(nullptr, D3D_FEATURE_LEVEL_11_0, riid, ppDevice);
+                IUnknown* targetAdapter = g_Vkd3dDxgiModule ? pAdapter : nullptr;
+                HRESULT hrVk = vkd3dCreate(targetAdapter, D3D_FEATURE_LEVEL_11_0, riid, ppDevice);
                 if (SUCCEEDED(hrVk)) {
-                    Log("[HOOK] D3D12CreateDevice -> vkd3d-proton (Vulkan 1.3 no_dxr) SUCCEEDED!");
+                    Log("[HOOK] D3D12CreateDevice -> vkd3d-proton (Vulkan 1.3) SUCCEEDED!");
                     if (ppDevice && *ppDevice && !orig_CheckFeatureSupport) {
                         void** vtable = *reinterpret_cast<void***>(*ppDevice);
                         void* pCheckFeature = *(vtable + 13);
@@ -197,6 +237,10 @@ HMODULE WINAPI hooked_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD 
             EnsureVkd3dLoaded();
             if (g_Vkd3dModule) return g_Vkd3dModule;
         }
+        if (ContainsIgnoreCase(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) {
+            EnsureVkd3dLoaded();
+            if (g_Vkd3dDxgiModule) return g_Vkd3dDxgiModule;
+        }
     }
     return orig_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
 }
@@ -210,6 +254,10 @@ HMODULE WINAPI hooked_LoadLibraryW(LPCWSTR lpLibFileName) {
         if (ContainsIgnoreCase(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) {
             EnsureVkd3dLoaded();
             if (g_Vkd3dModule) return g_Vkd3dModule;
+        }
+        if (ContainsIgnoreCase(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) {
+            EnsureVkd3dLoaded();
+            if (g_Vkd3dDxgiModule) return g_Vkd3dDxgiModule;
         }
     }
     return orig_LoadLibraryW(lpLibFileName);
@@ -233,12 +281,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             }
         }
 
-        Log("=== SpooferDLL v0.4.5 (Safe Maxwell Options + RootSig 1.1) Attached ===");
+        Log("=== SpooferDLL v0.5 (Agility SDK Bypass + Windows vkd3d Bridge) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
+                void* pGetInterface = GetProcAddress(hD3D12, "D3D12GetInterface");
+                if (pGetInterface) {
+                    MH_CreateHook(pGetInterface, &hooked_D3D12GetInterface, reinterpret_cast<void**>(&orig_D3D12GetInterface));
+                }
+            }
+            HMODULE hDxgi = LoadLibraryW(L"dxgi.dll");
+            if (hDxgi) {
+                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory"), &hooked_CreateDXGIFactory, reinterpret_cast<void**>(&orig_CreateDXGIFactory));
+                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory1"), &hooked_CreateDXGIFactory1, reinterpret_cast<void**>(&orig_CreateDXGIFactory1));
+                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory2"), &hooked_CreateDXGIFactory2, reinterpret_cast<void**>(&orig_CreateDXGIFactory2));
             }
             MH_CreateHookApi(L"kernelbase.dll", "LoadLibraryExW", &hooked_LoadLibraryExW, reinterpret_cast<void**>(&orig_LoadLibraryExW));
             MH_CreateHookApi(L"kernelbase.dll", "LoadLibraryW", &hooked_LoadLibraryW, reinterpret_cast<void**>(&orig_LoadLibraryW));
