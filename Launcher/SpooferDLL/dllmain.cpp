@@ -26,6 +26,7 @@ bool g_Vkd3dLoaded = false;
 HMODULE g_Vkd3dModule = nullptr;
 HMODULE g_Vkd3dCoreModule = nullptr;
 std::wstring g_SpooferDir;
+bool g_LoggedFeature[64] = { false };
 
 void Log(const std::string& msg) {
     std::ofstream logFile(g_SpooferDir + L"\\spoofer.log", std::ios::app);
@@ -38,7 +39,6 @@ void EnsureVkd3dLoaded() {
     if (g_Vkd3dLoaded || !g_UseVkd3d) return;
     g_Vkd3dLoaded = true;
 
-    // Disable fake DXR so vkd3d-proton never throws E_NOTIMPL (0x80004001) on non-RT GPUs
     SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_1");
     SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv");
     std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
@@ -47,7 +47,7 @@ void EnsureVkd3dLoaded() {
     g_Vkd3dModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
 
     if (g_Vkd3dModule && g_Vkd3dCoreModule) {
-        Log("[HOOK] Loaded vkd3d-proton (no_dxr / Vulkan 1.3 Raster) outside Loader Lock!");
+        Log("[HOOK] Loaded vkd3d-proton (no_dxr / Vulkan 1.3 Raster)!");
     } else {
         Log("[ERROR] Failed to load vkd3d\\d3d12.dll or d3d12core.dll!");
     }
@@ -70,68 +70,83 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
 
-    // 1. Spoof Feature Level 12_1 (Rasterized max without triggering DXR/Mesh E_NOTIMPL)
-    if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_FEATURE_LEVELS) {
+    int fid = static_cast<int>(Feature);
+    if (fid >= 0 && fid < 64 && !*(g_LoggedFeature + fid)) {
+        *(g_LoggedFeature + fid) = true;
+        Log("[CHECK] Feature ID: " + std::to_string(fid) + " | Size: " + std::to_string(FeatureSupportDataSize) + " | orig_hr: " + std::to_string(hr));
+    }
+
+    // ID 0: D3D12_FEATURE_D3D12_OPTIONS
+    if (Feature == D3D12_FEATURE_D3D12_OPTIONS && SUCCEEDED(hr)) {
+        auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
+        if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
+        if (pOpts->ResourceHeapTier < D3D12_RESOURCE_HEAP_TIER_2) pOpts->ResourceHeapTier = D3D12_RESOURCE_HEAP_TIER_2;
+        pOpts->ConservativeRasterizationTier = D3D12_CONSERVATIVE_RASTERIZATION_TIER_3;
+        pOpts->ROVsSupported = TRUE;
+        pOpts->TypedUAVLoadAdditionalFormats = TRUE;
+    }
+    // ID 2: D3D12_FEATURE_FEATURE_LEVELS
+    else if (Feature == D3D12_FEATURE_FEATURE_LEVELS && SUCCEEDED(hr)) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
         if (pLevels->MaxSupportedFeatureLevel < D3D_FEATURE_LEVEL_12_1) {
             pLevels->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_1;
-            Log("[HOOK] CheckFeatureSupport: Spoofed MaxSupportedFeatureLevel -> 12_1");
         }
     }
-    // 2. Spoof Resource Binding Tier 3 (Bindless Textures)
-    else if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_D3D12_OPTIONS) {
-        auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
-        if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) {
-            pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
-            Log("[HOOK] CheckFeatureSupport: Spoofed ResourceBindingTier -> Tier 3");
-        }
-    }
-    // 3. Spoof WaveOps + NVIDIA 32-thread Warp Size (RE Engine requirement)
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1) {
-        auto* pOpts1 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pFeatureSupportData);
-        if (SUCCEEDED(hr)) {
-            if (!pOpts1->WaveOps) pOpts1->WaveOps = TRUE;
-            if (pOpts1->WaveLaneCountMin < 32) pOpts1->WaveLaneCountMin = 32;
-            if (pOpts1->WaveLaneCountMax < 32) pOpts1->WaveLaneCountMax = 32;
-            Log("[HOOK] CheckFeatureSupport: Spoofed WaveOps + Warp32");
-        }
-    }
-    // 4. Spoof CastingFullyTypedFormatSupported (RE Engine render target casting)
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS3) {
-        auto* pOpts3 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(pFeatureSupportData);
-        if (SUCCEEDED(hr) && !pOpts3->CastingFullyTypedFormatSupported) {
-            pOpts3->CastingFullyTypedFormatSupported = TRUE;
-            Log("[HOOK] CheckFeatureSupport: Spoofed CastingFullyTypedFormatSupported -> TRUE");
-        }
-    }
-    // 5. Spoof MSAA 64KB Alignment + Shared Resource Tier
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS4) {
-        auto* pOpts4 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4*>(pFeatureSupportData);
-        if (SUCCEEDED(hr)) {
-            pOpts4->MSAA64KBAlignedTextureSupported = TRUE;
-            if (pOpts4->SharedResourceCompatibilityTier < D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1) {
-                pOpts4->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1;
-            }
-            Log("[HOOK] CheckFeatureSupport: Spoofed OPTIONS4 (MSAA64KB + SharedTier1)");
-        }
-    }
-    // 6. Spoof Enhanced Barriers (Newer RE Engine requirement)
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS12) {
-        auto* pOpts12 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12*>(pFeatureSupportData);
-        if (FAILED(hr) || !pOpts12->EnhancedBarriersSupported) {
-            pOpts12->EnhancedBarriersSupported = TRUE;
-            hr = S_OK;
-            Log("[HOOK] CheckFeatureSupport: Spoofed EnhancedBarriersSupported -> TRUE");
-        }
-    }
-    // 7. Spoof Shader Model 6.6
+    // ID 7: D3D12_FEATURE_SHADER_MODEL
     else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
         auto* pSM = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
         D3D_SHADER_MODEL targetSM = static_cast<D3D_SHADER_MODEL>(0x66);
         if (FAILED(hr) || pSM->HighestShaderModel < targetSM) {
             pSM->HighestShaderModel = targetSM;
             hr = S_OK;
-            Log("[HOOK] CheckFeatureSupport: Spoofed HighestShaderModel -> SM 6.6");
+        }
+    }
+    // ID 8: D3D12_FEATURE_D3D12_OPTIONS1 (WaveOps)
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1 && SUCCEEDED(hr)) {
+        auto* pOpts1 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pFeatureSupportData);
+        pOpts1->WaveOps = TRUE;
+        if (pOpts1->WaveLaneCountMin < 32) pOpts1->WaveLaneCountMin = 32;
+        if (pOpts1->WaveLaneCountMax < 32) pOpts1->WaveLaneCountMax = 32;
+    }
+    // ID 10: D3D12_FEATURE_D3D12_OPTIONS3
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS3 && SUCCEEDED(hr)) {
+        auto* pOpts3 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(pFeatureSupportData);
+        pOpts3->CastingFullyTypedFormatSupported = TRUE;
+        pOpts3->BarycentricsSupported = TRUE;
+    }
+    // ID 11: D3D12_FEATURE_D3D12_OPTIONS4
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS4 && SUCCEEDED(hr)) {
+        auto* pOpts4 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4*>(pFeatureSupportData);
+        pOpts4->MSAA64KBAlignedTextureSupported = TRUE;
+        pOpts4->Native16BitShaderOpsSupported = TRUE;
+        if (pOpts4->SharedResourceCompatibilityTier < D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1) {
+            pOpts4->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1;
+        }
+    }
+    // ID 15: D3D12_FEATURE_D3D12_OPTIONS6 (Variable Rate Shading - RE Engine uses VRS!)
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS6) {
+        auto* pOpts6 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS6*>(pFeatureSupportData);
+        if (FAILED(hr) || pOpts6->VariableShadingRateTier < D3D12_VARIABLE_SHADING_RATE_TIER_2) {
+            pOpts6->VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_2;
+            pOpts6->PerPrimitiveShadingRateSupportedWithViewportIndexing = TRUE;
+            hr = S_OK;
+        }
+    }
+    // ID 18: D3D12_FEATURE_D3D12_OPTIONS9 (AtomicInt64 - RE Engine uses 64-bit shader atomics!)
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS9) {
+        auto* pOpts9 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9*>(pFeatureSupportData);
+        if (FAILED(hr) || !pOpts9->AtomicInt64OnTypedResourceSupported) {
+            pOpts9->AtomicInt64OnTypedResourceSupported = TRUE;
+            pOpts9->AtomicInt64OnGroupSharedSupported = TRUE;
+            hr = S_OK;
+        }
+    }
+    // ID 21: D3D12_FEATURE_D3D12_OPTIONS12 (Enhanced Barriers)
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS12) {
+        auto* pOpts12 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12*>(pFeatureSupportData);
+        if (FAILED(hr) || !pOpts12->EnhancedBarriersSupported) {
+            pOpts12->EnhancedBarriersSupported = TRUE;
+            hr = S_OK;
         }
     }
     return hr;
@@ -233,7 +248,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             }
         }
 
-        Log("=== SpooferDLL v0.4.3 (RE Engine Full Options + no_dxr vkd3d) Attached ===");
+        Log("=== SpooferDLL v0.4.4 (RE9 Full Options + Unique ID Logger) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
