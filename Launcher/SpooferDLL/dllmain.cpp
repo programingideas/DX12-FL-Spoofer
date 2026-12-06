@@ -23,6 +23,7 @@ PFN_LoadLibraryW orig_LoadLibraryW = nullptr;
 
 bool g_UseVkd3d = false;
 HMODULE g_Vkd3dModule = nullptr;
+HMODULE g_Vkd3dCoreModule = nullptr;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -49,18 +50,27 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
 
+    Log("[HOOK] CheckFeatureSupport ID: " + std::to_string((int)Feature));
+
     if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_FEATURE_LEVELS) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
         if (pLevels->MaxSupportedFeatureLevel < D3D_FEATURE_LEVEL_12_2) {
             pLevels->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_2;
-            Log("[HOOK] CheckFeatureSupport: Spoofed MaxSupportedFeatureLevel -> 12_2");
+            Log("[HOOK] -> Spoofed MaxSupportedFeatureLevel -> 12_2");
         }
     }
     else if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_D3D12_OPTIONS) {
         auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
         if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) {
             pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
-            Log("[HOOK] CheckFeatureSupport: Spoofed ResourceBindingTier -> Tier 3");
+            Log("[HOOK] -> Spoofed ResourceBindingTier -> Tier 3");
+        }
+    }
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1) {
+        auto* pOpts1 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pFeatureSupportData);
+        if (SUCCEEDED(hr) && !pOpts1->WaveOps) {
+            pOpts1->WaveOps = TRUE;
+            Log("[HOOK] -> Spoofed WaveOps -> TRUE (RE Engine)");
         }
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS5) {
@@ -68,7 +78,7 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
         if (FAILED(hr) || pOpts5->RaytracingTier < D3D12_RAYTRACING_TIER_1_1) {
             pOpts5->RaytracingTier = D3D12_RAYTRACING_TIER_1_1;
             hr = S_OK;
-            Log("[HOOK] CheckFeatureSupport: Spoofed RaytracingTier -> Tier 1.1");
+            Log("[HOOK] -> Spoofed RaytracingTier -> Tier 1.1");
         }
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS7) {
@@ -76,7 +86,15 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
         if (FAILED(hr) || pOpts7->MeshShaderTier < D3D12_MESH_SHADER_TIER_1) {
             pOpts7->MeshShaderTier = D3D12_MESH_SHADER_TIER_1;
             hr = S_OK;
-            Log("[HOOK] CheckFeatureSupport: Spoofed MeshShaderTier -> Tier 1");
+            Log("[HOOK] -> Spoofed MeshShaderTier -> Tier 1");
+        }
+    }
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS12) {
+        auto* pOpts12 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12*>(pFeatureSupportData);
+        if (FAILED(hr) || !pOpts12->EnhancedBarriersSupported) {
+            pOpts12->EnhancedBarriersSupported = TRUE;
+            hr = S_OK;
+            Log("[HOOK] -> Spoofed EnhancedBarriersSupported -> TRUE (RE Engine)");
         }
     }
     else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
@@ -85,7 +103,7 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
         if (FAILED(hr) || pSM->HighestShaderModel < targetSM) {
             pSM->HighestShaderModel = targetSM;
             hr = S_OK;
-            Log("[HOOK] CheckFeatureSupport: Spoofed HighestShaderModel -> SM 6.6");
+            Log("[HOOK] -> Spoofed HighestShaderModel -> SM 6.6");
         }
     }
     return hr;
@@ -132,19 +150,35 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
     return hr;
 }
 
-bool IsD3D12Dll(LPCWSTR lpLibFileName) {
-    if (!lpLibFileName) return false;
-    std::wstring lib(lpLibFileName);
-    return (lib.find(L"d3d12.dll") != std::wstring::npos || lib.find(L"D3D12.dll") != std::wstring::npos);
+bool ContainsIgnoreCase(LPCWSTR lpStr, const wchar_t* subLower, const wchar_t* subUpper) {
+    if (!lpStr) return false;
+    std::wstring s(lpStr);
+    return (s.find(subLower) != std::wstring::npos || s.find(subUpper) != std::wstring::npos);
 }
 
 HMODULE WINAPI hooked_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
-    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) return g_Vkd3dModule;
+    if (g_UseVkd3d) {
+        if (g_Vkd3dCoreModule && ContainsIgnoreCase(lpLibFileName, L"d3d12core.dll", L"D3D12Core.dll")) {
+            Log("[HOOK] Blocked game D3D12Core.dll -> Returning vkd3d d3d12core.dll");
+            return g_Vkd3dCoreModule;
+        }
+        if (g_Vkd3dModule && ContainsIgnoreCase(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) {
+            return g_Vkd3dModule;
+        }
+    }
     return orig_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
 }
 
 HMODULE WINAPI hooked_LoadLibraryW(LPCWSTR lpLibFileName) {
-    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) return g_Vkd3dModule;
+    if (g_UseVkd3d) {
+        if (g_Vkd3dCoreModule && ContainsIgnoreCase(lpLibFileName, L"d3d12core.dll", L"D3D12Core.dll")) {
+            Log("[HOOK] Blocked game D3D12Core.dll -> Returning vkd3d d3d12core.dll");
+            return g_Vkd3dCoreModule;
+        }
+        if (g_Vkd3dModule && ContainsIgnoreCase(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) {
+            return g_Vkd3dModule;
+        }
+    }
     return orig_LoadLibraryW(lpLibFileName);
 }
 
@@ -166,12 +200,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
                 SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_2");
                 SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_upload_hvv");
                 std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
+                g_Vkd3dCoreModule = LoadLibraryExW((vkd3dDir + L"\\d3d12core.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
                 g_Vkd3dModule = LoadLibraryExW((vkd3dDir + L"\\d3d12.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-                if (!g_Vkd3dModule) Log("[ERROR] Failed to load vkd3d\\d3d12.dll!");
+                if (!g_Vkd3dModule || !g_Vkd3dCoreModule) Log("[ERROR] Missing vkd3d\\d3d12.dll or d3d12core.dll!");
             }
         }
 
-        Log("=== SpooferDLL v0.3.5 Attached ===");
+        Log("=== SpooferDLL v0.4 (RE9 Enhanced Barriers + Agility SDK Bypass) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
