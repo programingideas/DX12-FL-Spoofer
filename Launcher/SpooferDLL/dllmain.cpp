@@ -4,7 +4,6 @@
 #include <fstream>
 #include <string>
 #include <sstream>
-#include <iomanip>
 #include "MinHook.h"
 
 #pragma comment(lib, "d3d12.lib")
@@ -41,8 +40,8 @@ HMODULE g_Vkd3dModule = nullptr;
 HMODULE g_Vkd3dCoreModule = nullptr;
 HMODULE g_Vkd3dDxgiModule = nullptr;
 std::wstring g_SpooferDir;
+thread_local bool t_InDxgiHook = false;
 
-// Instant-flush logger so nothing is ever lost when a crash occurs
 void Log(const std::string& msg) {
     std::ofstream logFile(g_SpooferDir + L"\\spoofer.log", std::ios::app);
     if (logFile.is_open()) {
@@ -50,10 +49,8 @@ void Log(const std::string& msg) {
     }
 }
 
-// Vectored Exception Handler: Catches exact crashing DLL, offset, and exception code before process dies
 LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     DWORD code = pEx->ExceptionRecord->ExceptionCode;
-    // Ignore normal C++ / Win32 thread naming & debugger exceptions
     if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -87,11 +84,8 @@ void EnsureVkd3dLoaded() {
     SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv,pipeline_library_app_cache");
     SetEnvironmentVariableW(L"VKD3D_SHADER_CACHE_PATH", cacheDir.c_str());
 
-    Log("[STEP] Loading vkd3d\\dxgi.dll...");
     g_Vkd3dDxgiModule = orig_LoadLibraryExW((vkd3dDir + L"\\dxgi.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-    Log("[STEP] Loading vkd3d\\d3d12core.dll...");
     g_Vkd3dCoreModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12core.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-    Log("[STEP] Loading vkd3d\\d3d12.dll...");
     g_Vkd3dModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
 
     g_LoadingVkd3dNow = false;
@@ -103,7 +97,6 @@ void EnsureVkd3dLoaded() {
         Log("[ERROR] Failed to load vkd3d\\d3d12.dll or d3d12core.dll!");
     }
 }
-
 HRESULT WINAPI hooked_D3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug) {
     Log("[CALL] D3D12GetInterface called");
     if (g_UseVkd3d) {
@@ -119,6 +112,7 @@ D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
     if (SUCCEEDED(orig_D3D12CreateDevice(pAdapter, D3D_FEATURE_LEVEL_11_1, __uuidof(ID3D12Device), nullptr))) return D3D_FEATURE_LEVEL_11_1;
     return D3D_FEATURE_LEVEL_11_0;
 }
+
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
@@ -163,41 +157,52 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
 }
 
 HRESULT WINAPI hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-    Log("[CALL] CreateDXGIFactory");
-    if (g_UseVkd3d) {
+    if (g_UseVkd3d && !t_InDxgiHook) {
         EnsureVkd3dLoaded();
         if (g_Vkd3dDxgiModule) {
             auto fn = (PFN_CreateDXGIFactory)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory");
-            if (fn) return fn(riid, ppFactory);
+            if (fn) {
+                t_InDxgiHook = true;
+                HRESULT hr = fn(riid, ppFactory);
+                t_InDxgiHook = false;
+                return hr;
+            }
         }
     }
     return orig_CreateDXGIFactory(riid, ppFactory);
 }
 
 HRESULT WINAPI hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    Log("[CALL] CreateDXGIFactory1");
-    if (g_UseVkd3d) {
+    if (g_UseVkd3d && !t_InDxgiHook) {
         EnsureVkd3dLoaded();
         if (g_Vkd3dDxgiModule) {
             auto fn = (PFN_CreateDXGIFactory1)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory1");
-            if (fn) return fn(riid, ppFactory);
+            if (fn) {
+                t_InDxgiHook = true;
+                HRESULT hr = fn(riid, ppFactory);
+                t_InDxgiHook = false;
+                return hr;
+            }
         }
     }
     return orig_CreateDXGIFactory1(riid, ppFactory);
 }
 
 HRESULT WINAPI hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
-    Log("[CALL] CreateDXGIFactory2");
-    if (g_UseVkd3d) {
+    if (g_UseVkd3d && !t_InDxgiHook) {
         EnsureVkd3dLoaded();
         if (g_Vkd3dDxgiModule) {
             auto fn = (PFN_CreateDXGIFactory2)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory2");
-            if (fn) return fn(Flags, riid, ppFactory);
+            if (fn) {
+                t_InDxgiHook = true;
+                HRESULT hr = fn(Flags, riid, ppFactory);
+                t_InDxgiHook = false;
+                return hr;
+            }
         }
     }
     return orig_CreateDXGIFactory2(Flags, riid, ppFactory);
 }
-
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
     Log("[CALL] D3D12CreateDevice entered");
     D3D_FEATURE_LEVEL actualLevel = MinimumFeatureLevel;
@@ -291,7 +296,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             if (envBuf == L"1") g_UseVkd3d = true;
         }
 
-        Log("=== SpooferDLL v0.8 (Vectored Crash Tracer + Instant Flush) Attached ===");
+        Log("=== SpooferDLL v0.8.1 (Re-Entrancy Guard + Crash Tracer) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
