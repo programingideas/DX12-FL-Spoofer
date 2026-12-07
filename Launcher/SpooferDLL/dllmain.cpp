@@ -20,6 +20,7 @@ typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HMODULE(WINAPI* PFN_LoadLibraryExW)(LPCWSTR, HANDLE, DWORD);
 typedef HMODULE(WINAPI* PFN_LoadLibraryW)(LPCWSTR);
+typedef HMODULE(WINAPI* PFN_GetModuleHandleW)(LPCWSTR);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
 PFN_D3D12GetInterface orig_D3D12GetInterface = nullptr;
@@ -29,9 +30,11 @@ PFN_CreateDXGIFactory1 orig_CreateDXGIFactory1 = nullptr;
 PFN_CreateDXGIFactory2 orig_CreateDXGIFactory2 = nullptr;
 PFN_LoadLibraryExW orig_LoadLibraryExW = nullptr;
 PFN_LoadLibraryW orig_LoadLibraryW = nullptr;
+PFN_GetModuleHandleW orig_GetModuleHandleW = nullptr;
 
 bool g_UseVkd3d = false;
 bool g_Vkd3dLoaded = false;
+bool g_LoadingVkd3dNow = false;
 HMODULE g_Vkd3dModule = nullptr;
 HMODULE g_Vkd3dCoreModule = nullptr;
 HMODULE g_Vkd3dDxgiModule = nullptr;
@@ -45,19 +48,26 @@ void Log(const std::string& msg) {
 }
 
 void EnsureVkd3dLoaded() {
-    if (g_Vkd3dLoaded || !g_UseVkd3d) return;
-    g_Vkd3dLoaded = true;
+    if (g_Vkd3dLoaded || g_LoadingVkd3dNow || !g_UseVkd3d) return;
+    g_LoadingVkd3dNow = true;
+
+    std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
+    std::wstring cacheDir = vkd3dDir + L"\\cache";
+    CreateDirectoryW(cacheDir.c_str(), NULL);
 
     SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_1");
-    SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv");
-    std::wstring vkd3dDir = g_SpooferDir + L"\\vkd3d";
+    SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv,pipeline_library_app_cache");
+    SetEnvironmentVariableW(L"VKD3D_SHADER_CACHE_PATH", cacheDir.c_str());
 
     g_Vkd3dDxgiModule = orig_LoadLibraryExW((vkd3dDir + L"\\dxgi.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     g_Vkd3dCoreModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12core.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     g_Vkd3dModule = orig_LoadLibraryExW((vkd3dDir + L"\\d3d12.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
 
+    g_LoadingVkd3dNow = false;
+    g_Vkd3dLoaded = true;
+
     if (g_Vkd3dModule && g_Vkd3dCoreModule) {
-        Log(g_Vkd3dDxgiModule ? "[HOOK] Loaded vkd3d-proton + Windows DXGI Vulkan bridge!" : "[HOOK] Loaded vkd3d-proton (d3d12 + d3d12core)!");
+        Log(g_Vkd3dDxgiModule ? "[HOOK] Proton-Mode Ready: Loaded vkd3d + Vulkan DXGI + Shader Cache!" : "[HOOK] Loaded vkd3d-proton (d3d12 + d3d12core)!");
     } else {
         Log("[ERROR] Failed to load vkd3d\\d3d12.dll or d3d12core.dll!");
     }
@@ -65,7 +75,7 @@ void EnsureVkd3dLoaded() {
 
 HRESULT WINAPI hooked_D3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug) {
     if (g_UseVkd3d) {
-        Log("[HOOK] D3D12GetInterface intercepted -> Returning E_NOINTERFACE to bypass Agility SDK E_NOTIMPL");
+        Log("[HOOK] D3D12GetInterface -> E_NOINTERFACE (Bypassing Agility SDK)");
         return E_NOINTERFACE;
     }
     return orig_D3D12GetInterface ? orig_D3D12GetInterface(rclsid, riid, ppvDebug) : E_NOINTERFACE;
@@ -225,40 +235,39 @@ bool ContainsIgnoreCase(LPCWSTR lpStr, const wchar_t* subLower, const wchar_t* s
     return (s.find(subLower) != std::wstring::npos || s.find(subUpper) != std::wstring::npos);
 }
 
-HMODULE WINAPI hooked_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
-    if (g_UseVkd3d) {
-        if (ContainsIgnoreCase(lpLibFileName, L"d3d12core.dll", L"D3D12Core.dll")) {
-            EnsureVkd3dLoaded();
-            if (g_Vkd3dCoreModule) return g_Vkd3dCoreModule;
-        }
-        if (ContainsIgnoreCase(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) {
-            EnsureVkd3dLoaded();
-            if (g_Vkd3dModule) return g_Vkd3dModule;
-        }
-        if (ContainsIgnoreCase(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) {
-            EnsureVkd3dLoaded();
-            if (g_Vkd3dDxgiModule) return g_Vkd3dDxgiModule;
-        }
+HMODULE ResolveVkd3dRedirect(LPCWSTR lpLibFileName) {
+    if (!g_UseVkd3d || g_LoadingVkd3dNow || !lpLibFileName) return nullptr;
+    if (ContainsIgnoreCase(lpLibFileName, L"d3d12core.dll", L"D3D12Core.dll")) {
+        EnsureVkd3dLoaded();
+        return g_Vkd3dCoreModule;
     }
+    if (ContainsIgnoreCase(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) {
+        EnsureVkd3dLoaded();
+        return g_Vkd3dModule;
+    }
+    if (ContainsIgnoreCase(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) {
+        EnsureVkd3dLoaded();
+        return g_Vkd3dDxgiModule;
+    }
+    return nullptr;
+}
+
+HMODULE WINAPI hooked_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
+    HMODULE redir = ResolveVkd3dRedirect(lpLibFileName);
+    if (redir) return redir;
     return orig_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
 }
 
 HMODULE WINAPI hooked_LoadLibraryW(LPCWSTR lpLibFileName) {
-    if (g_UseVkd3d) {
-        if (ContainsIgnoreCase(lpLibFileName, L"d3d12core.dll", L"D3D12Core.dll")) {
-            EnsureVkd3dLoaded();
-            if (g_Vkd3dCoreModule) return g_Vkd3dCoreModule;
-        }
-        if (ContainsIgnoreCase(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) {
-            EnsureVkd3dLoaded();
-            if (g_Vkd3dModule) return g_Vkd3dModule;
-        }
-        if (ContainsIgnoreCase(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) {
-            EnsureVkd3dLoaded();
-            if (g_Vkd3dDxgiModule) return g_Vkd3dDxgiModule;
-        }
-    }
+    HMODULE redir = ResolveVkd3dRedirect(lpLibFileName);
+    if (redir) return redir;
     return orig_LoadLibraryW(lpLibFileName);
+}
+
+HMODULE WINAPI hooked_GetModuleHandleW(LPCWSTR lpModuleName) {
+    HMODULE redir = ResolveVkd3dRedirect(lpModuleName);
+    if (redir) return redir;
+    return orig_GetModuleHandleW(lpModuleName);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
@@ -279,7 +288,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             }
         }
 
-        Log("=== SpooferDLL v0.5 (Agility SDK Bypass + Windows vkd3d Bridge) Attached ===");
+        Log("=== SpooferDLL v0.6 (True Proton-Style GetModuleHandle + ShaderCache Bridge) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
@@ -298,6 +307,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             }
             MH_CreateHookApi(L"kernelbase.dll", "LoadLibraryExW", &hooked_LoadLibraryExW, reinterpret_cast<void**>(&orig_LoadLibraryExW));
             MH_CreateHookApi(L"kernelbase.dll", "LoadLibraryW", &hooked_LoadLibraryW, reinterpret_cast<void**>(&orig_LoadLibraryW));
+            MH_CreateHookApi(L"kernelbase.dll", "GetModuleHandleW", &hooked_GetModuleHandleW, reinterpret_cast<void**>(&orig_GetModuleHandleW));
             MH_EnableHook(MH_ALL_HOOKS);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
