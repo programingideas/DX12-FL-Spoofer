@@ -122,7 +122,7 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     if (Feature == D3D12_FEATURE_D3D12_OPTIONS && SUCCEEDED(hr)) {
         auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
         if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
-        pOpts->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+        if (pOpts->TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_1) pOpts->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_1;
     }
     else if (Feature == D3D12_FEATURE_FEATURE_LEVELS && SUCCEEDED(hr)) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
@@ -156,56 +156,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
         auto* pOpts12 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12*>(pFeatureSupportData);
         if (FAILED(hr) || !pOpts12->EnhancedBarriersSupported) { pOpts12->EnhancedBarriersSupported = TRUE; hr = S_OK; }
     }
-    return hr;
-}
-
-HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
-    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
-    Log("[CALL] CreateSwapChainForHwnd entered");
-    if (g_UseVkd3d && g_Vkd3dDxgiModule) {
-        auto fnCreateFac2 = (PFN_CreateDXGIFactory2)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory2");
-        if (fnCreateFac2) {
-            IDXGIFactory2* pVkFac = nullptr;
-            if (SUCCEEDED(fnCreateFac2(0, __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pVkFac))) && pVkFac) {
-                HRESULT hr = pVkFac->CreateSwapChainForHwnd(pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-                pVkFac->Release();
-                Log("[STEP] NativeVkSwapChain CreateSwapChainForHwnd HRESULT: " + std::to_string(hr));
-                return hr;
-            }
-        }
-    }
-    return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-}
-
-void HookFactoryVTable(void* pFactory) {
-    if (!pFactory || orig_CreateSwapChainForHwnd) return;
-    IDXGIFactory2* pFac2 = nullptr;
-    if (SUCCEEDED(static_cast<IUnknown*>(pFactory)->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pFac2))) && pFac2) {
-        void** vtable = *reinterpret_cast<void***>(pFac2);
-        void* pCreateSC = *(vtable + 15);
-        if (MH_CreateHook(pCreateSC, &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd)) == MH_OK) {
-            MH_EnableHook(pCreateSC);
-            Log("[HOOK] Installed IDXGIFactory2::CreateSwapChainForHwnd VTable hook");
-        }
-        pFac2->Release();
-    }
-}
-
-HRESULT WINAPI hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-    HRESULT hr = orig_CreateDXGIFactory(riid, ppFactory);
-    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryVTable(*ppFactory);
-    return hr;
-}
-
-HRESULT WINAPI hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    HRESULT hr = orig_CreateDXGIFactory1(riid, ppFactory);
-    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryVTable(*ppFactory);
-    return hr;
-}
-
-HRESULT WINAPI hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
-    HRESULT hr = orig_CreateDXGIFactory2(Flags, riid, ppFactory);
-    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryVTable(*ppFactory);
     return hr;
 }
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
