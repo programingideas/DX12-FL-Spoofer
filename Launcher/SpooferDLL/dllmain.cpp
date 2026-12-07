@@ -49,7 +49,6 @@ void Log(const std::string& msg) {
         logFile << msg << std::endl;
     }
 }
-
 LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     DWORD code = pEx->ExceptionRecord->ExceptionCode;
     if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
@@ -67,6 +66,8 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
         offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hFaultMod);
     }
 
+    if (std::string(modName) == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
+
     std::ostringstream oss;
     oss << "[CRASH] Exception 0x" << std::hex << code << " at " << modName << " + 0x" << offset;
     Log(oss.str());
@@ -82,7 +83,8 @@ void EnsureVkd3dLoaded() {
     CreateDirectoryW(cacheDir.c_str(), NULL);
 
     SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_1");
-    SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv,pipeline_library_app_cache");
+    SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv,force_static_cbv,pipeline_library_app_cache");
+    SetEnvironmentVariableW(L"VKD3D_DISABLE_EXTENSIONS", L"VK_EXT_descriptor_buffer,VK_EXT_extended_dynamic_state3,VK_KHR_push_descriptor");
     SetEnvironmentVariableW(L"VKD3D_SHADER_CACHE_PATH", cacheDir.c_str());
 
     g_Vkd3dDxgiModule = orig_LoadLibraryExW((vkd3dDir + L"\\dxgi.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -93,11 +95,12 @@ void EnsureVkd3dLoaded() {
     g_Vkd3dLoaded = true;
 
     if (g_Vkd3dModule && g_Vkd3dCoreModule) {
-        Log("[HOOK] Proton-Mode Ready: Loaded vkd3d + SwapChain VTable Bridge!");
+        Log("[HOOK] Proton-Mode Ready: Loaded vkd3d (Maxwell Safe Ext) + SwapChain Bridge!");
     } else {
         Log("[ERROR] Failed to load vkd3d\\d3d12.dll or d3d12core.dll!");
     }
 }
+
 HRESULT WINAPI hooked_D3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug) {
     if (g_UseVkd3d) {
         Log("[HOOK] D3D12GetInterface -> E_NOINTERFACE");
@@ -112,7 +115,6 @@ D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
     if (SUCCEEDED(orig_D3D12CreateDevice(pAdapter, D3D_FEATURE_LEVEL_11_1, __uuidof(ID3D12Device), nullptr))) return D3D_FEATURE_LEVEL_11_1;
     return D3D_FEATURE_LEVEL_11_0;
 }
-
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
@@ -120,6 +122,7 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     if (Feature == D3D12_FEATURE_D3D12_OPTIONS && SUCCEEDED(hr)) {
         auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
         if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
+        pOpts->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED;
     }
     else if (Feature == D3D12_FEATURE_FEATURE_LEVELS && SUCCEEDED(hr)) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
@@ -156,7 +159,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     return hr;
 }
 
-// VTable hook on real Windows IDXGIFactory2::CreateSwapChainForHwnd so sl.interposer.dll never crashes!
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
     Log("[CALL] CreateSwapChainForHwnd entered");
@@ -180,7 +182,6 @@ void HookFactoryVTable(void* pFactory) {
     IDXGIFactory2* pFac2 = nullptr;
     if (SUCCEEDED(static_cast<IUnknown*>(pFactory)->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pFac2))) && pFac2) {
         void** vtable = *reinterpret_cast<void***>(pFac2);
-        // IDXGIFactory2::CreateSwapChainForHwnd is VTable index 15
         void* pCreateSC = *(vtable + 15);
         if (MH_CreateHook(pCreateSC, &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd)) == MH_OK) {
             MH_EnableHook(pCreateSC);
@@ -216,7 +217,6 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         if (g_Vkd3dModule) {
             auto vkd3dCreate = (PFN_D3D12CreateDevice)GetProcAddress(g_Vkd3dModule, "D3D12CreateDevice");
             if (vkd3dCreate) {
-                Log("[STEP] Calling vkd3dCreate(nullptr, FL_11_0)...");
                 HRESULT hrVk = vkd3dCreate(nullptr, D3D_FEATURE_LEVEL_11_0, riid, ppDevice);
                 Log("[STEP] vkd3dCreate returned HRESULT: " + std::to_string(hrVk));
                 if (SUCCEEDED(hrVk)) {
@@ -302,7 +302,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             if (envBuf == L"1") g_UseVkd3d = true;
         }
 
-        Log("=== SpooferDLL v0.8.3 (Streamline-Safe VTable SwapChain + FL11_0 Fallback) Attached ===");
+        Log("=== SpooferDLL v0.9.3 (Maxwell Safe vkd3d + No Sparse Resources) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
