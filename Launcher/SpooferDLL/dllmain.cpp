@@ -254,6 +254,8 @@ bool ContainsIgnoreCase(LPCWSTR lpStr, const wchar_t* subLower, const wchar_t* s
 
 HMODULE ResolveVkd3dRedirect(LPCWSTR lpLibFileName) {
     if (!g_UseVkd3d || g_LoadingVkd3dNow || !lpLibFileName) return nullptr;
+    // Allow our Native VkDxgi bridge to load real System32\dxgi.dll without infinite recursion
+    if (ContainsIgnoreCase(lpLibFileName, L"system32\\dxgi.dll", L"System32\\dxgi.dll")) return nullptr;
     if (ContainsIgnoreCase(lpLibFileName, L"d3d12core.dll", L"D3D12Core.dll")) { EnsureVkd3dLoaded(); return g_Vkd3dCoreModule; }
     if (ContainsIgnoreCase(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) { EnsureVkd3dLoaded(); return g_Vkd3dModule; }
     if (ContainsIgnoreCase(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) { EnsureVkd3dLoaded(); return g_Vkd3dDxgiModule; }
@@ -296,7 +298,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             if (envBuf == L"1") g_UseVkd3d = true;
         }
 
-        Log("=== SpooferDLL v0.8.1 (Re-Entrancy Guard + Crash Tracer) Attached ===");
+        Log("=== SpooferDLL v0.8.2 (System32 Recursion Fix) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
