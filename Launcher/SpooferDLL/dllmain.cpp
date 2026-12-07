@@ -19,6 +19,7 @@ typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, v
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 typedef HMODULE(WINAPI* PFN_LoadLibraryExW)(LPCWSTR, HANDLE, DWORD);
 typedef HMODULE(WINAPI* PFN_LoadLibraryW)(LPCWSTR);
 typedef HMODULE(WINAPI* PFN_GetModuleHandleW)(LPCWSTR);
@@ -29,6 +30,7 @@ PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_CreateDXGIFactory orig_CreateDXGIFactory = nullptr;
 PFN_CreateDXGIFactory1 orig_CreateDXGIFactory1 = nullptr;
 PFN_CreateDXGIFactory2 orig_CreateDXGIFactory2 = nullptr;
+PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
 PFN_LoadLibraryExW orig_LoadLibraryExW = nullptr;
 PFN_LoadLibraryW orig_LoadLibraryW = nullptr;
 PFN_GetModuleHandleW orig_GetModuleHandleW = nullptr;
@@ -40,7 +42,6 @@ HMODULE g_Vkd3dModule = nullptr;
 HMODULE g_Vkd3dCoreModule = nullptr;
 HMODULE g_Vkd3dDxgiModule = nullptr;
 std::wstring g_SpooferDir;
-thread_local bool t_InDxgiHook = false;
 
 void Log(const std::string& msg) {
     std::ofstream logFile(g_SpooferDir + L"\\spoofer.log", std::ios::app);
@@ -92,13 +93,12 @@ void EnsureVkd3dLoaded() {
     g_Vkd3dLoaded = true;
 
     if (g_Vkd3dModule && g_Vkd3dCoreModule) {
-        Log(g_Vkd3dDxgiModule ? "[HOOK] Proton-Mode Ready: Loaded vkd3d + Native VkDxgi!" : "[HOOK] Loaded vkd3d-proton (d3d12 + d3d12core)!");
+        Log("[HOOK] Proton-Mode Ready: Loaded vkd3d + SwapChain VTable Bridge!");
     } else {
         Log("[ERROR] Failed to load vkd3d\\d3d12.dll or d3d12core.dll!");
     }
 }
 HRESULT WINAPI hooked_D3D12GetInterface(REFCLSID rclsid, REFIID riid, void** ppvDebug) {
-    Log("[CALL] D3D12GetInterface called");
     if (g_UseVkd3d) {
         Log("[HOOK] D3D12GetInterface -> E_NOINTERFACE");
         return E_NOINTERFACE;
@@ -156,52 +156,56 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     return hr;
 }
 
-HRESULT WINAPI hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-    if (g_UseVkd3d && !t_InDxgiHook) {
-        EnsureVkd3dLoaded();
-        if (g_Vkd3dDxgiModule) {
-            auto fn = (PFN_CreateDXGIFactory)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory");
-            if (fn) {
-                t_InDxgiHook = true;
-                HRESULT hr = fn(riid, ppFactory);
-                t_InDxgiHook = false;
+// VTable hook on real Windows IDXGIFactory2::CreateSwapChainForHwnd so sl.interposer.dll never crashes!
+HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
+    Log("[CALL] CreateSwapChainForHwnd entered");
+    if (g_UseVkd3d && g_Vkd3dDxgiModule) {
+        auto fnCreateFac2 = (PFN_CreateDXGIFactory2)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory2");
+        if (fnCreateFac2) {
+            IDXGIFactory2* pVkFac = nullptr;
+            if (SUCCEEDED(fnCreateFac2(0, __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pVkFac))) && pVkFac) {
+                HRESULT hr = pVkFac->CreateSwapChainForHwnd(pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+                pVkFac->Release();
+                Log("[STEP] NativeVkSwapChain CreateSwapChainForHwnd HRESULT: " + std::to_string(hr));
                 return hr;
             }
         }
     }
-    return orig_CreateDXGIFactory(riid, ppFactory);
+    return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+}
+
+void HookFactoryVTable(void* pFactory) {
+    if (!pFactory || orig_CreateSwapChainForHwnd) return;
+    IDXGIFactory2* pFac2 = nullptr;
+    if (SUCCEEDED(static_cast<IUnknown*>(pFactory)->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pFac2))) && pFac2) {
+        void** vtable = *reinterpret_cast<void***>(pFac2);
+        // IDXGIFactory2::CreateSwapChainForHwnd is VTable index 15
+        void* pCreateSC = *(vtable + 15);
+        if (MH_CreateHook(pCreateSC, &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd)) == MH_OK) {
+            MH_EnableHook(pCreateSC);
+            Log("[HOOK] Installed IDXGIFactory2::CreateSwapChainForHwnd VTable hook");
+        }
+        pFac2->Release();
+    }
+}
+
+HRESULT WINAPI hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
+    HRESULT hr = orig_CreateDXGIFactory(riid, ppFactory);
+    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryVTable(*ppFactory);
+    return hr;
 }
 
 HRESULT WINAPI hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    if (g_UseVkd3d && !t_InDxgiHook) {
-        EnsureVkd3dLoaded();
-        if (g_Vkd3dDxgiModule) {
-            auto fn = (PFN_CreateDXGIFactory1)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory1");
-            if (fn) {
-                t_InDxgiHook = true;
-                HRESULT hr = fn(riid, ppFactory);
-                t_InDxgiHook = false;
-                return hr;
-            }
-        }
-    }
-    return orig_CreateDXGIFactory1(riid, ppFactory);
+    HRESULT hr = orig_CreateDXGIFactory1(riid, ppFactory);
+    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryVTable(*ppFactory);
+    return hr;
 }
 
 HRESULT WINAPI hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
-    if (g_UseVkd3d && !t_InDxgiHook) {
-        EnsureVkd3dLoaded();
-        if (g_Vkd3dDxgiModule) {
-            auto fn = (PFN_CreateDXGIFactory2)GetProcAddress(g_Vkd3dDxgiModule, "CreateDXGIFactory2");
-            if (fn) {
-                t_InDxgiHook = true;
-                HRESULT hr = fn(Flags, riid, ppFactory);
-                t_InDxgiHook = false;
-                return hr;
-            }
-        }
-    }
-    return orig_CreateDXGIFactory2(Flags, riid, ppFactory);
+    HRESULT hr = orig_CreateDXGIFactory2(Flags, riid, ppFactory);
+    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryVTable(*ppFactory);
+    return hr;
 }
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
     Log("[CALL] D3D12CreateDevice entered");
@@ -233,6 +237,9 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
     D3D_FEATURE_LEVEL nativeMax = DetectNativeMaxFeatureLevel(pAdapter);
     if (MinimumFeatureLevel > nativeMax) actualLevel = nativeMax;
     HRESULT hr = orig_D3D12CreateDevice(pAdapter, actualLevel, riid, ppDevice);
+    if (FAILED(hr) && actualLevel != D3D_FEATURE_LEVEL_11_0) {
+        hr = orig_D3D12CreateDevice(pAdapter, D3D_FEATURE_LEVEL_11_0, riid, ppDevice);
+    }
     Log("[STEP] orig_D3D12CreateDevice returned HRESULT: " + std::to_string(hr));
 
     if (SUCCEEDED(hr) && ppDevice && *ppDevice && !orig_CheckFeatureSupport) {
@@ -254,11 +261,8 @@ bool ContainsIgnoreCase(LPCWSTR lpStr, const wchar_t* subLower, const wchar_t* s
 
 HMODULE ResolveVkd3dRedirect(LPCWSTR lpLibFileName) {
     if (!g_UseVkd3d || g_LoadingVkd3dNow || !lpLibFileName) return nullptr;
-    // Allow our Native VkDxgi bridge to load real System32\dxgi.dll without infinite recursion
-    if (ContainsIgnoreCase(lpLibFileName, L"system32\\dxgi.dll", L"System32\\dxgi.dll")) return nullptr;
     if (ContainsIgnoreCase(lpLibFileName, L"d3d12core.dll", L"D3D12Core.dll")) { EnsureVkd3dLoaded(); return g_Vkd3dCoreModule; }
     if (ContainsIgnoreCase(lpLibFileName, L"d3d12.dll", L"D3D12.dll")) { EnsureVkd3dLoaded(); return g_Vkd3dModule; }
-    if (ContainsIgnoreCase(lpLibFileName, L"dxgi.dll", L"DXGI.dll")) { EnsureVkd3dLoaded(); return g_Vkd3dDxgiModule; }
     return nullptr;
 }
 
@@ -298,7 +302,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             if (envBuf == L"1") g_UseVkd3d = true;
         }
 
-        Log("=== SpooferDLL v0.8.2 (System32 Recursion Fix) Attached ===");
+        Log("=== SpooferDLL v0.8.3 (Streamline-Safe VTable SwapChain + FL11_0 Fallback) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
