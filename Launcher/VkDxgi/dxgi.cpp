@@ -4,10 +4,21 @@
 #include <string>
 #include <vector>
 
+#pragma comment(lib, "gdi32.lib")
+
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_DXGIGetDebugInterface1)(UINT, REFIID, void**);
+
+MIDL_INTERFACE("53cb5d8b-7121-472d-b65a-03363f9e7f3a")
+ID3D12DXGISwapChainFactory : public IUnknown {
+public:
+    virtual HRESULT STDMETHODCALLTYPE CreateSwapChain(
+        IDXGIFactory* pFactory, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
+        IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) = 0;
+};
 
 static HMODULE g_RealDxgi = nullptr;
 
@@ -20,13 +31,19 @@ HMODULE GetRealDxgi() {
     }
     return g_RealDxgi;
 }
-
 class NativeVkSwapChain : public IDXGISwapChain4 {
     ULONG m_refCount = 1;
     HWND m_hwnd = nullptr;
     DXGI_SWAP_CHAIN_DESC1 m_desc = {};
     ID3D12Device* m_device = nullptr;
     ID3D12CommandQueue* m_queue = nullptr;
+    ID3D12CommandAllocator* m_cmdAlloc = nullptr;
+    ID3D12GraphicsCommandList* m_cmdList = nullptr;
+    ID3D12Fence* m_fence = nullptr;
+    HANDLE m_fenceEvent = nullptr;
+    UINT64 m_fenceValue = 0;
+    ID3D12Resource* m_readbackBuf = nullptr;
+    UINT m_rowPitch = 0;
     std::vector<ID3D12Resource*> m_buffers;
     UINT m_currentBuffer = 0;
 
@@ -66,9 +83,37 @@ public:
                     m_buffers.push_back(pRes);
                 }
             }
+
+            m_rowPitch = (m_desc.Width * 4 + 255) & ~255;
+            D3D12_HEAP_PROPERTIES rbHeap = {};
+            rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC rbDesc = {};
+            rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rbDesc.Width = static_cast<UINT64>(m_rowPitch) * m_desc.Height;
+            rbDesc.Height = 1;
+            rbDesc.DepthOrArraySize = 1;
+            rbDesc.MipLevels = 1;
+            rbDesc.SampleDesc.Count = 1;
+            rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            m_device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_readbackBuf));
+            m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&m_cmdAlloc));
+            if (m_cmdAlloc) {
+                m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_cmdAlloc, nullptr,
+                    __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void**>(&m_cmdList));
+                if (m_cmdList) m_cmdList->Close();
+            }
+            m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&m_fence));
+            m_fenceEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
         }
     }
     ~NativeVkSwapChain() {
+        if (m_fenceEvent) CloseHandle(m_fenceEvent);
+        if (m_fence) m_fence->Release();
+        if (m_cmdList) m_cmdList->Release();
+        if (m_cmdAlloc) m_cmdAlloc->Release();
+        if (m_readbackBuf) m_readbackBuf->Release();
         for (auto* buf : m_buffers) if (buf) buf->Release();
         if (m_device) m_device->Release();
         if (m_queue) m_queue->Release();
@@ -103,7 +148,71 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Present(UINT SyncInterval, UINT Flags) override {
-        if (!m_buffers.empty()) {
+        if (!m_buffers.empty() && m_cmdAlloc && m_cmdList && m_readbackBuf && m_queue && m_fence && m_hwnd) {
+            ID3D12Resource* src = m_buffers.at(m_currentBuffer);
+            if (src && SUCCEEDED(m_cmdAlloc->Reset()) && SUCCEEDED(m_cmdList->Reset(m_cmdAlloc, nullptr))) {
+                D3D12_RESOURCE_BARRIER b1 = {};
+                b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b1.Transition.pResource = src;
+                b1.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                b1.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                b1.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                m_cmdList->ResourceBarrier(1, &b1);
+
+                D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
+                dstLoc.pResource = m_readbackBuf;
+                dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dstLoc.PlacedFootprint.Footprint.Format = m_desc.Format != DXGI_FORMAT_UNKNOWN ? m_desc.Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+                dstLoc.PlacedFootprint.Footprint.Width = m_desc.Width;
+                dstLoc.PlacedFootprint.Footprint.Height = m_desc.Height;
+                dstLoc.PlacedFootprint.Footprint.Depth = 1;
+                dstLoc.PlacedFootprint.Footprint.RowPitch = m_rowPitch;
+
+                D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
+                srcLoc.pResource = src;
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                srcLoc.SubresourceIndex = 0;
+
+                m_cmdList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+
+                D3D12_RESOURCE_BARRIER b2 = b1;
+                b2.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                b2.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                m_cmdList->ResourceBarrier(1, &b2);
+
+                m_cmdList->Close();
+                ID3D12CommandList* lists = m_cmdList;
+                m_queue->ExecuteCommandLists(1, &lists);
+
+                m_fenceValue++;
+                m_queue->Signal(m_fence, m_fenceValue);
+                if (m_fence->GetCompletedValue() < m_fenceValue) {
+                    m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
+                    WaitForSingleObject(m_fenceEvent, 100);
+                }
+
+                void* pData = nullptr;
+                D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(m_rowPitch) * m_desc.Height };
+                if (SUCCEEDED(m_readbackBuf->Map(0, &readRange, &pData)) && pData) {
+                    HDC hdc = GetDC(m_hwnd);
+                    if (hdc) {
+                        BITMAPINFO bmi = {};
+                        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                        bmi.bmiHeader.biWidth = static_cast<LONG>(m_rowPitch / 4);
+                        bmi.bmiHeader.biHeight = -static_cast<LONG>(m_desc.Height);
+                        bmi.bmiHeader.biPlanes = 1;
+                        bmi.bmiHeader.biBitCount = 32;
+                        bmi.bmiHeader.biCompression = BI_RGB;
+                        RECT rc = {};
+                        GetClientRect(m_hwnd, &rc);
+                        StretchDIBits(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                            0, 0, m_desc.Width, m_desc.Height, pData, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                        ReleaseDC(m_hwnd, hdc);
+                    }
+                    D3D12_RANGE emptyRange = { 0, 0 };
+                    m_readbackBuf->Unmap(0, &emptyRange);
+                }
+            }
             m_currentBuffer = (m_currentBuffer + 1) % static_cast<UINT>(m_buffers.size());
         }
         return S_OK;
@@ -113,7 +222,6 @@ public:
         if (Buffer >= m_buffers.size() || !m_buffers.at(Buffer)) return E_INVALIDARG;
         return m_buffers.at(Buffer)->QueryInterface(riid, ppSurface);
     }
-
     HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL, IDXGIOutput*) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* pFullscreen, IDXGIOutput** ppTarget) override {
         if (pFullscreen) *pFullscreen = FALSE;
@@ -257,7 +365,13 @@ public:
     BOOL STDMETHODCALLTYPE IsCurrent() override { return m_realFactory->IsCurrent(); }
     BOOL STDMETHODCALLTYPE IsWindowedStereoEnabled() override { return m_realFactory->IsWindowedStereoEnabled(); }
     HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
-        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** ppSwapChain) override {
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFull, IDXGIOutput* pOut, IDXGISwapChain1** ppSwapChain) override {
+        ID3D12DXGISwapChainFactory* pVkScFactory = nullptr;
+        if (pDevice && SUCCEEDED(pDevice->QueryInterface(__uuidof(ID3D12DXGISwapChainFactory), reinterpret_cast<void**>(&pVkScFactory))) && pVkScFactory) {
+            HRESULT hr = pVkScFactory->CreateSwapChain(this, hWnd, pDesc, pFull, pOut, ppSwapChain);
+            pVkScFactory->Release();
+            if (SUCCEEDED(hr)) return hr;
+        }
         ID3D12CommandQueue* pQueue = nullptr;
         if (pDevice && SUCCEEDED(pDevice->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&pQueue)))) {
             *ppSwapChain = new NativeVkSwapChain(pQueue, hWnd, pDesc);
