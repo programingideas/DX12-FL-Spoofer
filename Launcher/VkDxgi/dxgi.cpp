@@ -47,6 +47,70 @@ class NativeVkSwapChain : public IDXGISwapChain4 {
     std::vector<ID3D12Resource*> m_buffers;
     UINT m_currentBuffer = 0;
 
+    void ReleaseBuffers() {
+        if (m_fence && m_queue && m_fenceEvent) {
+            m_fenceValue++;
+            m_queue->Signal(m_fence, m_fenceValue);
+            if (m_fence->GetCompletedValue() < m_fenceValue) {
+                m_fence->SetEventOnCompletion(m_fenceValue, m_fenceEvent);
+                WaitForSingleObject(m_fenceEvent, 500);
+            }
+        }
+        if (m_readbackBuf) { m_readbackBuf->Release(); m_readbackBuf = nullptr; }
+        for (auto* buf : m_buffers) if (buf) buf->Release();
+        m_buffers.clear();
+        m_currentBuffer = 0;
+    }
+
+    void AllocateBuffers() {
+        if (!m_device) return;
+        if (m_desc.Width == 0) m_desc.Width = 1280;
+        if (m_desc.Height == 0) m_desc.Height = 720;
+        if (m_desc.BufferCount == 0) m_desc.BufferCount = 2;
+
+        DXGI_FORMAT safeFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+            safeFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+        }
+        m_desc.Format = safeFmt;
+
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC resDesc = {};
+        resDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        resDesc.Width = m_desc.Width;
+        resDesc.Height = m_desc.Height;
+        resDesc.DepthOrArraySize = 1;
+        resDesc.MipLevels = 1;
+        resDesc.Format = safeFmt;
+        resDesc.SampleDesc.Count = 1;
+        resDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        resDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        for (UINT i = 0; i < m_desc.BufferCount; ++i) {
+            ID3D12Resource* pRes = nullptr;
+            if (SUCCEEDED(m_device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &resDesc,
+                D3D12_RESOURCE_STATE_PRESENT, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&pRes)))) {
+                m_buffers.push_back(pRes);
+            }
+        }
+
+        m_rowPitch = (m_desc.Width * 4 + 255) & ~255;
+        D3D12_HEAP_PROPERTIES rbHeap = {};
+        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC rbDesc = {};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rbDesc.Width = static_cast<UINT64>(m_rowPitch) * m_desc.Height;
+        rbDesc.Height = 1;
+        rbDesc.DepthOrArraySize = 1;
+        rbDesc.MipLevels = 1;
+        rbDesc.SampleDesc.Count = 1;
+        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        m_device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_readbackBuf));
+    }
+
 public:
     NativeVkSwapChain(ID3D12CommandQueue* pQueue, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc)
         : m_hwnd(hWnd), m_desc(*pDesc), m_queue(pQueue) {
@@ -60,44 +124,7 @@ public:
             if (m_desc.Width == 0) m_desc.Width = (rc.right - rc.left) > 0 ? (rc.right - rc.left) : 1280;
             if (m_desc.Height == 0) m_desc.Height = (rc.bottom - rc.top) > 0 ? (rc.bottom - rc.top) : 720;
         }
-        if (m_desc.BufferCount == 0) m_desc.BufferCount = 2;
-
         if (m_device) {
-            D3D12_HEAP_PROPERTIES heapProps = {};
-            heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_RESOURCE_DESC resDesc = {};
-            resDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            resDesc.Width = m_desc.Width;
-            resDesc.Height = m_desc.Height;
-            resDesc.DepthOrArraySize = 1;
-            resDesc.MipLevels = 1;
-            resDesc.Format = m_desc.Format != DXGI_FORMAT_UNKNOWN ? m_desc.Format : DXGI_FORMAT_R8G8B8A8_UNORM;
-            resDesc.SampleDesc.Count = 1;
-            resDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            resDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-
-            for (UINT i = 0; i < m_desc.BufferCount; ++i) {
-                ID3D12Resource* pRes = nullptr;
-                if (SUCCEEDED(m_device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &resDesc,
-                    D3D12_RESOURCE_STATE_PRESENT, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&pRes)))) {
-                    m_buffers.push_back(pRes);
-                }
-            }
-
-            m_rowPitch = (m_desc.Width * 4 + 255) & ~255;
-            D3D12_HEAP_PROPERTIES rbHeap = {};
-            rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
-            D3D12_RESOURCE_DESC rbDesc = {};
-            rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rbDesc.Width = static_cast<UINT64>(m_rowPitch) * m_desc.Height;
-            rbDesc.Height = 1;
-            rbDesc.DepthOrArraySize = 1;
-            rbDesc.MipLevels = 1;
-            rbDesc.SampleDesc.Count = 1;
-            rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-            m_device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_readbackBuf));
             m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void**>(&m_cmdAlloc));
             if (m_cmdAlloc) {
                 m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_cmdAlloc, nullptr,
@@ -106,15 +133,15 @@ public:
             }
             m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&m_fence));
             m_fenceEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+            AllocateBuffers();
         }
     }
     ~NativeVkSwapChain() {
+        ReleaseBuffers();
         if (m_fenceEvent) CloseHandle(m_fenceEvent);
         if (m_fence) m_fence->Release();
         if (m_cmdList) m_cmdList->Release();
         if (m_cmdAlloc) m_cmdAlloc->Release();
-        if (m_readbackBuf) m_readbackBuf->Release();
-        for (auto* buf : m_buffers) if (buf) buf->Release();
         if (m_device) m_device->Release();
         if (m_queue) m_queue->Release();
     }
@@ -162,7 +189,7 @@ public:
                 D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
                 dstLoc.pResource = m_readbackBuf;
                 dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                dstLoc.PlacedFootprint.Footprint.Format = m_desc.Format != DXGI_FORMAT_UNKNOWN ? m_desc.Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+                dstLoc.PlacedFootprint.Footprint.Format = m_desc.Format;
                 dstLoc.PlacedFootprint.Footprint.Width = m_desc.Width;
                 dstLoc.PlacedFootprint.Footprint.Height = m_desc.Height;
                 dstLoc.PlacedFootprint.Footprint.Depth = 1;
@@ -194,6 +221,17 @@ public:
                 void* pData = nullptr;
                 D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(m_rowPitch) * m_desc.Height };
                 if (SUCCEEDED(m_readbackBuf->Map(0, &readRange, &pData)) && pData) {
+                    if (m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+                        BYTE* row = static_cast<BYTE*>(pData);
+                        for (UINT y = 0; y < m_desc.Height; ++y) {
+                            UINT32* px = reinterpret_cast<UINT32*>(row + y * m_rowPitch);
+                            for (UINT x = 0; x < m_desc.Width; ++x) {
+                                UINT32 c = *(px + x);
+                                *(px + x) = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
+                            }
+                        }
+                    }
+
                     HDC hdc = GetDC(m_hwnd);
                     if (hdc) {
                         BITMAPINFO bmi = {};
@@ -243,9 +281,13 @@ public:
         pDesc->Flags = m_desc.Flags;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT Width, UINT Height, DXGI_FORMAT, UINT) override {
+    HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT) override {
+        ReleaseBuffers();
+        if (BufferCount > 0) m_desc.BufferCount = BufferCount;
         if (Width > 0) m_desc.Width = Width;
         if (Height > 0) m_desc.Height = Height;
+        if (NewFormat != DXGI_FORMAT_UNKNOWN) m_desc.Format = NewFormat;
+        AllocateBuffers();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC*) override { return S_OK; }
