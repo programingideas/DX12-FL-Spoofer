@@ -202,10 +202,10 @@ public:
 };
 class NativeVkFactory : public IDXGIFactory7 {
     ULONG m_refCount = 1;
-    IDXGIFactory6* m_realFactory = nullptr;
+    IDXGIFactory7* m_realFactory = nullptr;
 
 public:
-    NativeVkFactory(IDXGIFactory6* pReal) : m_realFactory(pReal) {}
+    NativeVkFactory(IDXGIFactory7* pReal) : m_realFactory(pReal) {}
     ~NativeVkFactory() { if (m_realFactory) m_realFactory->Release(); }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -290,8 +290,8 @@ extern "C" HRESULT WINAPI CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppF
     HMODULE hReal = GetRealDxgi();
     if (!hReal) return E_FAIL;
     auto fn = reinterpret_cast<PFN_CreateDXGIFactory2>(GetProcAddress(hReal, "CreateDXGIFactory2"));
-    IDXGIFactory6* pRealFactory = nullptr;
-    HRESULT hr = fn(Flags, __uuidof(IDXGIFactory6), reinterpret_cast<void**>(&pRealFactory));
+    IDXGIFactory7* pRealFactory = nullptr;
+    HRESULT hr = fn(Flags, __uuidof(IDXGIFactory7), reinterpret_cast<void**>(&pRealFactory));
     if (SUCCEEDED(hr) && pRealFactory) {
         auto* pWrap = new NativeVkFactory(pRealFactory);
         hr = pWrap->QueryInterface(riid, ppFactory);
