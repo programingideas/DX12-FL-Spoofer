@@ -83,8 +83,7 @@ void EnsureVkd3dLoaded() {
     CreateDirectoryW(cacheDir.c_str(), NULL);
 
     SetEnvironmentVariableW(L"VKD3D_FEATURE_LEVEL", L"12_1");
-    SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,no_upload_hvv,force_static_cbv,pipeline_library_app_cache");
-    SetEnvironmentVariableW(L"VKD3D_DISABLE_EXTENSIONS", L"VK_EXT_descriptor_buffer,VK_EXT_extended_dynamic_state3,VK_KHR_push_descriptor");
+    SetEnvironmentVariableW(L"VKD3D_CONFIG", L"no_dxr,single_queue");
     SetEnvironmentVariableW(L"VKD3D_SHADER_CACHE_PATH", cacheDir.c_str());
 
     g_Vkd3dDxgiModule = orig_LoadLibraryExW((vkd3dDir + L"\\dxgi.dll").c_str(), NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -95,7 +94,7 @@ void EnsureVkd3dLoaded() {
     g_Vkd3dLoaded = true;
 
     if (g_Vkd3dModule && g_Vkd3dCoreModule) {
-        Log("[HOOK] Proton-Mode Ready: Loaded vkd3d (Maxwell Safe Ext) + SwapChain Bridge!");
+        Log("[HOOK] Proton-Mode Ready: Loaded vkd3d (Single-Queue Maxwell + Disk Cache)!");
     } else {
         Log("[ERROR] Failed to load vkd3d\\d3d12.dll or d3d12core.dll!");
     }
@@ -122,7 +121,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     if (Feature == D3D12_FEATURE_D3D12_OPTIONS && SUCCEEDED(hr)) {
         auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
         if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
-        if (pOpts->TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_1) pOpts->TiledResourcesTier = D3D12_TILED_RESOURCES_TIER_1;
     }
     else if (Feature == D3D12_FEATURE_FEATURE_LEVELS && SUCCEEDED(hr)) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
@@ -302,7 +300,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             if (envBuf == L"1") g_UseVkd3d = true;
         }
 
-        Log("=== SpooferDLL v0.9.4 (Clean Full Build + TiledTier1) Attached ===");
+        Log("=== SpooferDLL v0.9.5 (Single-Queue Maxwell + Disk Cache) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
