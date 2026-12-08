@@ -68,9 +68,10 @@ class NativeVkSwapChain : public IDXGISwapChain4 {
         if (m_desc.Height == 0) m_desc.Height = 720;
         if (m_desc.BufferCount == 0) m_desc.BufferCount = 2;
 
-        DXGI_FORMAT safeFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-        if (m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || m_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
-            safeFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+        // Default to B8G8R8A8_UNORM so GPU writes native Windows GDI BGRA order with zero CPU swap loop!
+        DXGI_FORMAT safeFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+            safeFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
         }
         m_desc.Format = safeFmt;
 
