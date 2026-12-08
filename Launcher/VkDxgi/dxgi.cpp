@@ -1,10 +1,11 @@
 #include <windows.h>
 #include <dxgi1_6.h>
 #include <d3d12.h>
+#include <d3d11.h>
 #include <string>
 #include <vector>
 
-#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "d3d11.lib")
 
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
@@ -47,6 +48,41 @@ class NativeVkSwapChain : public IDXGISwapChain4 {
     std::vector<ID3D12Resource*> m_buffers;
     UINT m_currentBuffer = 0;
 
+    // Hardware D3D11 presenter swapchain so Windows DWM displays WS_EX_NOREDIRECTIONBITMAP gameplay windows!
+    ID3D11Device* m_d3d11Dev = nullptr;
+    ID3D11DeviceContext* m_d3d11Ctx = nullptr;
+    IDXGISwapChain* m_d3d11Swap = nullptr;
+    ID3D11Texture2D* m_d3d11Staging = nullptr;
+
+    void InitD3D11Presenter() {
+        if (m_d3d11Swap || !m_hwnd) return;
+        DXGI_SWAP_CHAIN_DESC scd = {};
+        scd.BufferCount = 2;
+        scd.BufferDesc.Width = m_desc.Width;
+        scd.BufferDesc.Height = m_desc.Height;
+        scd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.OutputWindow = m_hwnd;
+        scd.SampleDesc.Count = 1;
+        scd.Windowed = TRUE;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+        if (SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
+            D3D11_SDK_VERSION, &scd, &m_d3d11Swap, &m_d3d11Dev, nullptr, &m_d3d11Ctx)) && m_d3d11Dev) {
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = m_desc.Width;
+            td.Height = m_desc.Height;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_STAGING;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            m_d3d11Dev->CreateTexture2D(&td, nullptr, &m_d3d11Staging);
+        }
+    }
+
     void ReleaseBuffers() {
         if (m_fence && m_queue && m_fenceEvent) {
             m_fenceValue++;
@@ -56,6 +92,10 @@ class NativeVkSwapChain : public IDXGISwapChain4 {
                 WaitForSingleObject(m_fenceEvent, 500);
             }
         }
+        if (m_d3d11Staging) { m_d3d11Staging->Release(); m_d3d11Staging = nullptr; }
+        if (m_d3d11Swap) { m_d3d11Swap->Release(); m_d3d11Swap = nullptr; }
+        if (m_d3d11Ctx) { m_d3d11Ctx->Release(); m_d3d11Ctx = nullptr; }
+        if (m_d3d11Dev) { m_d3d11Dev->Release(); m_d3d11Dev = nullptr; }
         if (m_readbackBuf) { m_readbackBuf->Release(); m_readbackBuf = nullptr; }
         for (auto* buf : m_buffers) if (buf) buf->Release();
         m_buffers.clear();
@@ -176,6 +216,8 @@ public:
 
     HRESULT STDMETHODCALLTYPE Present(UINT SyncInterval, UINT Flags) override {
         if (!m_buffers.empty() && m_cmdAlloc && m_cmdList && m_readbackBuf && m_queue && m_fence) {
+            if (!m_d3d11Swap) InitD3D11Presenter();
+
             ID3D12Resource* src = m_buffers.at(m_currentBuffer);
             if (src && SUCCEEDED(m_cmdAlloc->Reset()) && SUCCEEDED(m_cmdList->Reset(m_cmdAlloc, nullptr))) {
                 D3D12_RESOURCE_BARRIER b1 = {};
@@ -221,35 +263,32 @@ public:
                 void* pData = nullptr;
                 D3D12_RANGE readRange = { 0, static_cast<SIZE_T>(m_rowPitch) * m_desc.Height };
                 if (SUCCEEDED(m_readbackBuf->Map(0, &readRange, &pData)) && pData) {
-                    if (m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
-                        BYTE* row = static_cast<BYTE*>(pData);
-                        for (UINT y = 0; y < m_desc.Height; ++y) {
-                            UINT32* px = reinterpret_cast<UINT32*>(row + y * m_rowPitch);
-                            for (UINT x = 0; x < m_desc.Width; ++x) {
-                                UINT32 c = *(px + x);
-                                *(px + x) = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
+                    if (m_d3d11Swap && m_d3d11Ctx && m_d3d11Staging) {
+                        D3D11_MAPPED_SUBRESOURCE mapped = {};
+                        if (SUCCEEDED(m_d3d11Ctx->Map(m_d3d11Staging, 0, D3D11_MAP_WRITE, 0, &mapped))) {
+                            BYTE* srcRow = static_cast<BYTE*>(pData);
+                            BYTE* dstRow = static_cast<BYTE*>(mapped.pData);
+                            bool swapRB = (m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+                            for (UINT y = 0; y < m_desc.Height; ++y) {
+                                if (!swapRB) {
+                                    memcpy(dstRow + y * mapped.RowPitch, srcRow + y * m_rowPitch, m_desc.Width * 4);
+                                } else {
+                                    UINT32* sPx = reinterpret_cast<UINT32*>(srcRow + y * m_rowPitch);
+                                    UINT32* dPx = reinterpret_cast<UINT32*>(dstRow + y * mapped.RowPitch);
+                                    for (UINT x = 0; x < m_desc.Width; ++x) {
+                                        UINT32 c = *(sPx + x);
+                                        *(dPx + x) = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
+                                    }
+                                }
                             }
+                            m_d3d11Ctx->Unmap(m_d3d11Staging, 0);
+                            ID3D11Texture2D* pBackBuf = nullptr;
+                            if (SUCCEEDED(m_d3d11Swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&pBackBuf))) && pBackBuf) {
+                                m_d3d11Ctx->CopyResource(pBackBuf, m_d3d11Staging);
+                                pBackBuf->Release();
+                            }
+                            m_d3d11Swap->Present(0, 0);
                         }
-                    }
-
-                    HWND targetWnd = IsWindow(m_hwnd) ? m_hwnd : GetForegroundWindow();
-                    HDC hdc = GetDC(targetWnd);
-                    if (hdc) {
-                        BITMAPINFO bmi = {};
-                        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                        bmi.bmiHeader.biWidth = static_cast<LONG>(m_rowPitch / 4);
-                        bmi.bmiHeader.biHeight = -static_cast<LONG>(m_desc.Height);
-                        bmi.bmiHeader.biPlanes = 1;
-                        bmi.bmiHeader.biBitCount = 32;
-                        bmi.bmiHeader.biCompression = BI_RGB;
-                        RECT rc = {};
-                        GetClientRect(targetWnd, &rc);
-                        int dstW = (rc.right - rc.left) > 0 ? (rc.right - rc.left) : static_cast<int>(m_desc.Width);
-                        int dstH = (rc.bottom - rc.top) > 0 ? (rc.bottom - rc.top) : static_cast<int>(m_desc.Height);
-                        SetStretchBltMode(hdc, COLORONCOLOR);
-                        StretchDIBits(hdc, 0, 0, dstW, dstH,
-                            0, 0, m_desc.Width, m_desc.Height, pData, &bmi, DIB_RGB_COLORS, SRCCOPY);
-                        ReleaseDC(targetWnd, hdc);
                     }
                     D3D12_RANGE emptyRange = { 0, 0 };
                     m_readbackBuf->Unmap(0, &emptyRange);
