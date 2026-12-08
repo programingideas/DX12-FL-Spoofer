@@ -68,7 +68,6 @@ class NativeVkSwapChain : public IDXGISwapChain4 {
         if (m_desc.Height == 0) m_desc.Height = 720;
         if (m_desc.BufferCount == 0) m_desc.BufferCount = 2;
 
-        // Default to B8G8R8A8_UNORM so GPU writes native Windows GDI BGRA order with zero CPU swap loop!
         DXGI_FORMAT safeFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
         if (m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || m_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
             safeFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -176,7 +175,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Present(UINT SyncInterval, UINT Flags) override {
-        if (!m_buffers.empty() && m_cmdAlloc && m_cmdList && m_readbackBuf && m_queue && m_fence && m_hwnd) {
+        if (!m_buffers.empty() && m_cmdAlloc && m_cmdList && m_readbackBuf && m_queue && m_fence) {
             ID3D12Resource* src = m_buffers.at(m_currentBuffer);
             if (src && SUCCEEDED(m_cmdAlloc->Reset()) && SUCCEEDED(m_cmdList->Reset(m_cmdAlloc, nullptr))) {
                 D3D12_RESOURCE_BARRIER b1 = {};
@@ -233,7 +232,8 @@ public:
                         }
                     }
 
-                    HDC hdc = GetDC(m_hwnd);
+                    HWND targetWnd = IsWindow(m_hwnd) ? m_hwnd : GetForegroundWindow();
+                    HDC hdc = GetDC(targetWnd);
                     if (hdc) {
                         BITMAPINFO bmi = {};
                         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -243,10 +243,13 @@ public:
                         bmi.bmiHeader.biBitCount = 32;
                         bmi.bmiHeader.biCompression = BI_RGB;
                         RECT rc = {};
-                        GetClientRect(m_hwnd, &rc);
-                        StretchDIBits(hdc, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                        GetClientRect(targetWnd, &rc);
+                        int dstW = (rc.right - rc.left) > 0 ? (rc.right - rc.left) : static_cast<int>(m_desc.Width);
+                        int dstH = (rc.bottom - rc.top) > 0 ? (rc.bottom - rc.top) : static_cast<int>(m_desc.Height);
+                        SetStretchBltMode(hdc, COLORONCOLOR);
+                        StretchDIBits(hdc, 0, 0, dstW, dstH,
                             0, 0, m_desc.Width, m_desc.Height, pData, &bmi, DIB_RGB_COLORS, SRCCOPY);
-                        ReleaseDC(m_hwnd, hdc);
+                        ReleaseDC(targetWnd, hdc);
                     }
                     D3D12_RANGE emptyRange = { 0, 0 };
                     m_readbackBuf->Unmap(0, &emptyRange);
