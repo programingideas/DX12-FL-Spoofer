@@ -12,15 +12,16 @@
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateSwapChain)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-typedef HRESULT(WINAPI* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
+PFN_CreateSwapChain orig_CreateSwapChain = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
-PFN_ResizeBuffers orig_ResizeBuffers = nullptr;
 
 bool g_DeviceVTableHooked = false;
+bool g_DxgiHooked = false;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -43,6 +44,18 @@ DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
     return fmt;
 }
 
+HRESULT WINAPI hooked_CreateSwapChain(IDXGIFactory* pThis, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain) {
+    if (pDesc) {
+        DXGI_SWAP_CHAIN_DESC safeDesc = *pDesc;
+        safeDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        safeDesc.BufferDesc.Format = ClampSwapChainFormat(safeDesc.BufferDesc.Format);
+        HRESULT hr = orig_CreateSwapChain(pThis, pDevice, &safeDesc, ppSwapChain);
+        Log("[DXGI] Sanitized CreateSwapChain -> " + HexHr(hr));
+        return hr;
+    }
+    return orig_CreateSwapChain(pThis, pDevice, pDesc, ppSwapChain);
+}
+
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
     if (pDesc) {
@@ -56,15 +69,10 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
 }
 
-HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pThis, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) {
-    UINT safeFlags = SwapChainFlags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    DXGI_FORMAT safeFmt = ClampSwapChainFormat(NewFormat);
-    HRESULT hr = orig_ResizeBuffers(pThis, BufferCount, Width, Height, safeFmt, safeFlags);
-    Log("[DXGI] Sanitized ResizeBuffers(Fmt=" + std::to_string(safeFmt) + ", Flags=" + std::to_string(safeFlags) + ") -> " + HexHr(hr));
-    return hr;
-}
-
 void InstallRealSystemDxgiHooks() {
+    if (g_DxgiHooked) return;
+    g_DxgiHooked = true;
+
     wchar_t sysDir[MAX_PATH];
     GetSystemDirectoryW(sysDir, MAX_PATH);
     std::wstring dxgiPath = std::wstring(sysDir) + L"\\dxgi.dll";
@@ -77,11 +85,10 @@ void InstallRealSystemDxgiHooks() {
     IDXGIFactory2* pFac2 = nullptr;
     if (SUCCEEDED(fnCreateFac2(0, __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pFac2))) && pFac2) {
         void** facVt = *reinterpret_cast<void***>(pFac2);
-        // Index 15 on real Windows System32\dxgi.dll IDXGIFactory2 is CreateSwapChainForHwnd
-        if (MH_CreateHook(*(facVt + 15), &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd)) == MH_OK) {
-            MH_EnableHook(*(facVt + 15));
-            Log("[HOOK] Hooked Real System32\\dxgi.dll CreateSwapChainForHwnd (ALLOW_TEARING + HDR Clamp)");
-        }
+        MH_CreateHook(*(facVt + 10), &hooked_CreateSwapChain, reinterpret_cast<void**>(&orig_CreateSwapChain));
+        MH_CreateHook(*(facVt + 15), &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
+        MH_EnableHook(MH_ALL_HOOKS);
+        Log("[HOOK] Hooked Real System32\\dxgi.dll CreateSwapChain + CreateSwapChainForHwnd (Outside Loader Lock!)");
         pFac2->Release();
     }
 }
@@ -151,6 +158,9 @@ D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
 }
 
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
+    // Safe outside DllMain Loader Lock!
+    InstallRealSystemDxgiHooks();
+
     D3D_FEATURE_LEVEL actualLevel = MinimumFeatureLevel;
     D3D_FEATURE_LEVEL nativeMax = DetectNativeMaxFeatureLevel(pAdapter);
     if (MinimumFeatureLevel > nativeMax) actualLevel = nativeMax;
@@ -175,10 +185,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         dllPath.resize(len);
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
-        Log("=== SpooferDLL v1.9 (System32 DXGI ALLOW_TEARING & HDR Clamp) Attached ===");
+        Log("=== SpooferDLL v2.0 (Loader-Lock-Safe DXGI ALLOW_TEARING & HDR Clamp) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
-            InstallRealSystemDxgiHooks();
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
