@@ -12,18 +12,24 @@
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
 typedef HRESULT(WINAPI* PFN_CreatePipelineState)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateCommandQueue)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+typedef void(WINAPI* PFN_ExecuteCommandLists)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-typedef VOID(WINAPI* PFN_ExitProcess)(UINT);
+typedef BOOL(WINAPI* PFN_TerminateProcess)(HANDLE, UINT);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_CreatePipelineState orig_CreatePipelineState = nullptr;
+PFN_CreateCommandQueue orig_CreateCommandQueue = nullptr;
+PFN_ExecuteCommandLists orig_ExecuteCommandLists = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
-PFN_ExitProcess orig_ExitProcess = nullptr;
+PFN_TerminateProcess orig_TerminateProcess = nullptr;
 
 bool g_DeviceVTableHooked = false;
 bool g_DxgiHooked = false;
+bool g_QueueHooked = false;
+volatile LONG g_PsoCounter = 0;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -39,18 +45,39 @@ std::string HexHr(HRESULT hr) {
     return oss.str();
 }
 
-VOID WINAPI hooked_ExitProcess(UINT uExitCode) {
-    Log("[EXIT] Game called ExitProcess(" + std::to_string(uExitCode) + ")");
-    orig_ExitProcess(uExitCode);
+LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
+    DWORD code = pEx->ExceptionRecord->ExceptionCode;
+    if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    PVOID addr = pEx->ExceptionRecord->ExceptionAddress;
+    HMODULE hFaultMod = nullptr;
+    char modName[MAX_PATH] = "UNKNOWN";
+    uintptr_t offset = reinterpret_cast<uintptr_t>(addr);
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCSTR>(addr), &hFaultMod) && hFaultMod) {
+        GetModuleFileNameA(hFaultMod, modName, MAX_PATH);
+        offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hFaultMod);
+    }
+    if (std::string(modName) == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
+    std::ostringstream oss;
+    oss << "[CRASH] Code=0x" << std::hex << code << " at " << modName << " + 0x" << offset;
+    Log(oss.str());
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
+BOOL WINAPI hooked_TerminateProcess(HANDLE hProcess, UINT uExitCode) {
+    if (hProcess == GetCurrentProcess()) {
+        Log("[TERMINATE] Game called TerminateProcess(" + std::to_string(uExitCode) + ") after PSO #" + std::to_string(g_PsoCounter));
+    }
+    return orig_TerminateProcess(hProcess, uExitCode);
+}
 DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
     if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         return DXGI_FORMAT_R8G8B8A8_UNORM;
     }
     return fmt;
 }
-
 
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
@@ -65,12 +92,32 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
 }
 
+void WINAPI hooked_ExecuteCommandLists(ID3D12CommandQueue* pThis, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists) {
+    static bool s_firstExec = false;
+    if (!s_firstExec) {
+        s_firstExec = true;
+        Log("[GPU] First ExecuteCommandLists submitted (Num=" + std::to_string(NumCommandLists) + ")!");
+    }
+    orig_ExecuteCommandLists(pThis, NumCommandLists, ppCommandLists);
+}
+
+HRESULT WINAPI hooked_CreateCommandQueue(ID3D12Device* pThis, const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppQueue) {
+    HRESULT hr = orig_CreateCommandQueue(pThis, pDesc, riid, ppQueue);
+    if (SUCCEEDED(hr) && ppQueue && *ppQueue && !g_QueueHooked) {
+        g_QueueHooked = true;
+        void** qVt = *reinterpret_cast<void***>(*ppQueue);
+        if (MH_CreateHook(*(qVt + 10), &hooked_ExecuteCommandLists, reinterpret_cast<void**>(&orig_ExecuteCommandLists)) == MH_OK) {
+            MH_EnableHook(*(qVt + 10));
+        }
+    }
+    return hr;
+}
+
 HRESULT WINAPI hooked_CreatePipelineState(ID3D12Device2* pThis, const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc, REFIID riid, void** ppPSO) {
-    static int s_psoCount = 0;
-    s_psoCount++;
+    LONG idx = InterlockedIncrement(&g_PsoCounter);
     HRESULT hr = orig_CreatePipelineState(pThis, pDesc, riid, ppPSO);
-    if (s_psoCount <= 3 || FAILED(hr)) {
-        Log("[PSO-STREAM #" + std::to_string(s_psoCount) + "] CreatePipelineState -> " + HexHr(hr));
+    if (FAILED(hr)) {
+        Log("[FAIL] PSO #" + std::to_string(idx) + " failed -> " + HexHr(hr));
     }
     return hr;
 }
@@ -92,7 +139,6 @@ void InstallRealSystemDxgiHooks() {
         pFac2->Release();
     }
 }
-
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
@@ -139,22 +185,21 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     return hr;
 }
 
-
 void InstallDeviceVTableHooks(void* pDev) {
     if (!pDev || g_DeviceVTableHooked) return;
     g_DeviceVTableHooked = true;
     void** vt = *reinterpret_cast<void***>(pDev);
 
+    MH_CreateHook(*(vt + 8), &hooked_CreateCommandQueue, reinterpret_cast<void**>(&orig_CreateCommandQueue));
     MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
-    // VTable index 47 on ID3D12Device2 is CreatePipelineState (Stream PSOs used by RE Engine!)
     ID3D12Device2* pDev2 = nullptr;
     if (SUCCEEDED(static_cast<IUnknown*>(pDev)->QueryInterface(__uuidof(ID3D12Device2), reinterpret_cast<void**>(&pDev2))) && pDev2) {
         void** vt2 = *reinterpret_cast<void***>(pDev2);
         MH_CreateHook(*(vt2 + 47), &hooked_CreatePipelineState, reinterpret_cast<void**>(&orig_CreatePipelineState));
         pDev2->Release();
-        Log("[HOOK] Installed ID3D12Device2::CreatePipelineState (Stream PSO) Hook");
     }
     MH_EnableHook(MH_ALL_HOOKS);
+    Log("[HOOK] Installed PSO + ExecuteCommandLists + VEH Driver Crash Catcher");
 }
 
 D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
@@ -191,14 +236,16 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         dllPath.resize(len);
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
-        Log("=== SpooferDLL v2.2 (Stream PSO Index 47 + ExitProcess Catcher) Attached ===");
+        AddVectoredExceptionHandler(1, CrashTracerHandler);
+
+        Log("=== SpooferDLL v2.3 (PSO Counter + ExecuteCommandLists + VEH Driver Tracer) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
             }
-            MH_CreateHookApi(L"kernel32.dll", "ExitProcess", &hooked_ExitProcess, reinterpret_cast<void**>(&orig_ExitProcess));
+            MH_CreateHookApi(L"kernelbase.dll", "TerminateProcess", &hooked_TerminateProcess, reinterpret_cast<void**>(&orig_TerminateProcess));
             MH_EnableHook(MH_ALL_HOOKS);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
@@ -206,5 +253,3 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
-
-
