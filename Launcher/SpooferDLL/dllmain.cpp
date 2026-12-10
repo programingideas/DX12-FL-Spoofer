@@ -11,17 +11,27 @@
 
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
+typedef HRESULT(WINAPI* PFN_CreateGraphicsPipelineState)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateComputePipelineState)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateCommandList)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CmdListClose)(ID3D12GraphicsCommandList*);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
-typedef HRESULT(WINAPI* PFN_CreateSwapChain)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+typedef HRESULT(WINAPI* PFN_Present1)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
-PFN_CreateSwapChain orig_CreateSwapChain = nullptr;
+PFN_CreateGraphicsPipelineState orig_CreateGraphicsPipelineState = nullptr;
+PFN_CreateComputePipelineState orig_CreateComputePipelineState = nullptr;
+PFN_CreateCommandList orig_CreateCommandList = nullptr;
+PFN_CmdListClose orig_CmdListClose = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
+PFN_Present1 orig_Present1 = nullptr;
 
 bool g_DeviceVTableHooked = false;
 bool g_DxgiHooked = false;
+bool g_CmdListHooked = false;
+bool g_SwapChainHooked = false;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -37,6 +47,37 @@ std::string HexHr(HRESULT hr) {
     return oss.str();
 }
 
+void LogExceptionDetails(const char* tag, PEXCEPTION_POINTERS pEx) {
+    DWORD code = pEx->ExceptionRecord->ExceptionCode;
+    PVOID addr = pEx->ExceptionRecord->ExceptionAddress;
+    HMODULE hFaultMod = nullptr;
+    char modName[MAX_PATH] = "UNKNOWN";
+    uintptr_t offset = reinterpret_cast<uintptr_t>(addr);
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCSTR>(addr), &hFaultMod) && hFaultMod) {
+        GetModuleFileNameA(hFaultMod, modName, MAX_PATH);
+        offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hFaultMod);
+    }
+    if (std::string(modName) == "UNKNOWN") return;
+    std::ostringstream oss;
+    oss << tag << " Code=0x" << std::hex << code << " at " << modName << " + 0x" << offset;
+    Log(oss.str());
+}
+
+LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
+    DWORD code = pEx->ExceptionRecord->ExceptionCode;
+    if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    LogExceptionDetails("[VEH-CRASH]", pEx);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+LONG WINAPI UnhandledCrashFilter(PEXCEPTION_POINTERS pEx) {
+    LogExceptionDetails("[FATAL-UNHANDLED]", pEx);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
     if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -44,16 +85,15 @@ DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
     return fmt;
 }
 
-HRESULT WINAPI hooked_CreateSwapChain(IDXGIFactory* pThis, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain) {
-    if (pDesc) {
-        DXGI_SWAP_CHAIN_DESC safeDesc = *pDesc;
-        safeDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-        safeDesc.BufferDesc.Format = ClampSwapChainFormat(safeDesc.BufferDesc.Format);
-        HRESULT hr = orig_CreateSwapChain(pThis, pDevice, &safeDesc, ppSwapChain);
-        Log("[DXGI] Sanitized CreateSwapChain -> " + HexHr(hr));
-        return hr;
+HRESULT WINAPI hooked_Present1(IDXGISwapChain1* pThis, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pParams) {
+    static bool s_loggedFirst = false;
+    UINT safeFlags = PresentFlags & ~DXGI_PRESENT_ALLOW_TEARING;
+    HRESULT hr = orig_Present1(pThis, SyncInterval, safeFlags, pParams);
+    if (!s_loggedFirst || FAILED(hr)) {
+        s_loggedFirst = true;
+        Log("[DXGI] Present1 -> " + HexHr(hr));
     }
-    return orig_CreateSwapChain(pThis, pDevice, pDesc, ppSwapChain);
+    return hr;
 }
 
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
@@ -64,33 +104,52 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
         safeDesc.Format = ClampSwapChainFormat(safeDesc.Format);
         HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
         Log("[DXGI] Sanitized CreateSwapChainForHwnd(Fmt=" + std::to_string(safeDesc.Format) + ", Flags=" + std::to_string(safeDesc.Flags) + ") -> " + HexHr(hr));
+        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainHooked) {
+            g_SwapChainHooked = true;
+            void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
+            if (MH_CreateHook(*(scVt + 22), &hooked_Present1, reinterpret_cast<void**>(&orig_Present1)) == MH_OK) {
+                MH_EnableHook(*(scVt + 22));
+            }
+        }
         return hr;
     }
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
 }
 
-void InstallRealSystemDxgiHooks() {
-    if (g_DxgiHooked) return;
-    g_DxgiHooked = true;
-
-    wchar_t sysDir[MAX_PATH];
-    GetSystemDirectoryW(sysDir, MAX_PATH);
-    std::wstring dxgiPath = std::wstring(sysDir) + L"\\dxgi.dll";
-    HMODULE hSysDxgi = LoadLibraryW(dxgiPath.c_str());
-    if (!hSysDxgi) return;
-
-    auto fnCreateFac2 = reinterpret_cast<PFN_CreateDXGIFactory2>(GetProcAddress(hSysDxgi, "CreateDXGIFactory2"));
-    if (!fnCreateFac2) return;
-
-    IDXGIFactory2* pFac2 = nullptr;
-    if (SUCCEEDED(fnCreateFac2(0, __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pFac2))) && pFac2) {
-        void** facVt = *reinterpret_cast<void***>(pFac2);
-        MH_CreateHook(*(facVt + 10), &hooked_CreateSwapChain, reinterpret_cast<void**>(&orig_CreateSwapChain));
-        MH_CreateHook(*(facVt + 15), &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
-        MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Hooked Real System32\\dxgi.dll CreateSwapChain + CreateSwapChainForHwnd (Outside Loader Lock!)");
-        pFac2->Release();
+HRESULT WINAPI hooked_CreateGraphicsPipelineState(ID3D12Device* pThis, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPSO) {
+    HRESULT hr = orig_CreateGraphicsPipelineState(pThis, pDesc, riid, ppPSO);
+    if (FAILED(hr)) {
+        Log("[FAIL] CreateGraphicsPipelineState -> " + HexHr(hr));
     }
+    return hr;
+}
+
+HRESULT WINAPI hooked_CreateComputePipelineState(ID3D12Device* pThis, const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPSO) {
+    HRESULT hr = orig_CreateComputePipelineState(pThis, pDesc, riid, ppPSO);
+    if (FAILED(hr)) {
+        Log("[FAIL] CreateComputePipelineState -> " + HexHr(hr));
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_CmdListClose(ID3D12GraphicsCommandList* pThis) {
+    HRESULT hr = orig_CmdListClose(pThis);
+    if (FAILED(hr)) {
+        Log("[FAIL] CommandList::Close -> " + HexHr(hr));
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_CreateCommandList(ID3D12Device* pThis, UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* pAlloc, ID3D12PipelineState* pPSO, REFIID riid, void** ppList) {
+    HRESULT hr = orig_CreateCommandList(pThis, nodeMask, type, pAlloc, pPSO, riid, ppList);
+    if (SUCCEEDED(hr) && ppList && *ppList && !g_CmdListHooked) {
+        g_CmdListHooked = true;
+        void** clVt = *reinterpret_cast<void***>(*ppList);
+        if (MH_CreateHook(*(clVt + 9), &hooked_CmdListClose, reinterpret_cast<void**>(&orig_CmdListClose)) == MH_OK) {
+            MH_EnableHook(*(clVt + 9));
+        }
+    }
+    return hr;
 }
 
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
@@ -139,15 +198,35 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     return hr;
 }
 
+void InstallRealSystemDxgiHooks() {
+    if (g_DxgiHooked) return;
+    g_DxgiHooked = true;
+    wchar_t sysDir[MAX_PATH];
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    HMODULE hSysDxgi = LoadLibraryW((std::wstring(sysDir) + L"\\dxgi.dll").c_str());
+    if (!hSysDxgi) return;
+    auto fnCreateFac2 = reinterpret_cast<PFN_CreateDXGIFactory2>(GetProcAddress(hSysDxgi, "CreateDXGIFactory2"));
+    if (!fnCreateFac2) return;
+    IDXGIFactory2* pFac2 = nullptr;
+    if (SUCCEEDED(fnCreateFac2(0, __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pFac2))) && pFac2) {
+        void** facVt = *reinterpret_cast<void***>(pFac2);
+        MH_CreateHook(*(facVt + 15), &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
+        MH_EnableHook(*(facVt + 15));
+        pFac2->Release();
+    }
+}
+
 void InstallDeviceVTableHooks(void* pDev) {
     if (!pDev || g_DeviceVTableHooked) return;
     g_DeviceVTableHooked = true;
     void** vt = *reinterpret_cast<void***>(pDev);
 
-    if (MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport)) == MH_OK) {
-        MH_EnableHook(*(vt + 13));
-        Log("[HOOK] Installed ID3D12Device::CheckFeatureSupport Spoofer");
-    }
+    MH_CreateHook(*(vt + 10), &hooked_CreateGraphicsPipelineState, reinterpret_cast<void**>(&orig_CreateGraphicsPipelineState));
+    MH_CreateHook(*(vt + 11), &hooked_CreateComputePipelineState, reinterpret_cast<void**>(&orig_CreateComputePipelineState));
+    MH_CreateHook(*(vt + 12), &hooked_CreateCommandList, reinterpret_cast<void**>(&orig_CreateCommandList));
+    MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
+    MH_EnableHook(MH_ALL_HOOKS);
+    Log("[HOOK] Installed Post-SwapChain X-Ray (PSO + CmdList + Present1 + Crash Filter)");
 }
 
 D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
@@ -158,7 +237,6 @@ D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
 }
 
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
-    // Safe outside DllMain Loader Lock!
     InstallRealSystemDxgiHooks();
 
     D3D_FEATURE_LEVEL actualLevel = MinimumFeatureLevel;
@@ -185,7 +263,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         dllPath.resize(len);
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
-        Log("=== SpooferDLL v2.0 (Loader-Lock-Safe DXGI ALLOW_TEARING & HDR Clamp) Attached ===");
+        AddVectoredExceptionHandler(1, CrashTracerHandler);
+        SetUnhandledExceptionFilter(UnhandledCrashFilter);
+
+        Log("=== SpooferDLL v2.1 (Complete Post-SwapChain X-Ray) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
