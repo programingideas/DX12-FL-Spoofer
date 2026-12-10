@@ -11,15 +11,19 @@
 
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
+typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
+PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
+PFN_QueryInterface orig_SwapChainQueryInterface = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
 
 bool g_DeviceVTableHooked = false;
 bool g_DxgiHooked = false;
+bool g_SwapChainQIHooked = false;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -57,10 +61,41 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     std::ostringstream oss;
     oss << "[EXCEPTION] Code=0x" << std::hex << code << " at " << modStr << " + 0x" << offset
         << " | FaultAddr=0x" << faultAddr
-        << " | RAX=0x" << ctx->Rax << " RCX=0x" << ctx->Rcx << " RDX=0x" << ctx->Rdx
-        << " RBX=0x" << ctx->Rbx << " RSI=0x" << ctx->Rsi << " RDI=0x" << ctx->Rdi;
+        << " | RAX=0x" << ctx->Rax << " RCX=0x" << ctx->Rcx << " RDX=0x" << ctx->Rdx;
     Log(oss.str());
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+HRESULT WINAPI hooked_DeviceQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
+    HRESULT hr = orig_DeviceQueryInterface(pThis, riid, ppv);
+    if (FAILED(hr) && ppv) {
+        // Never allow ID3D12Device1..ID3D12Device10 queries to leave a NULL pointer (RCX=0x0) in RE9!
+        if (riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
+            riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == __uuidof(ID3D12Device6) ||
+            riid == __uuidof(ID3D12Device7) || riid == __uuidof(ID3D12Device8) || riid == __uuidof(ID3D12Device9) ||
+            riid == __uuidof(ID3D12Device10)) {
+            pThis->AddRef();
+            *ppv = pThis;
+            static bool s_logged = false;
+            if (!s_logged) { s_logged = true; Log("[HOOK] Spoofed ID3D12Device5..10 QueryInterface -> S_OK!"); }
+            return S_OK;
+        }
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_SwapChainQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
+    HRESULT hr = orig_SwapChainQueryInterface(pThis, riid, ppv);
+    if (FAILED(hr) && ppv) {
+        if (riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
+            riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4)) {
+            pThis->AddRef();
+            *ppv = pThis;
+            Log("[HOOK] Spoofed IDXGISwapChain1..4 QueryInterface -> S_OK!");
+            return S_OK;
+        }
+    }
+    return hr;
 }
 
 DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
@@ -78,6 +113,13 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
         safeDesc.Format = ClampSwapChainFormat(safeDesc.Format);
         HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
         Log("[DXGI] CreateSwapChainForHwnd -> " + HexHr(hr));
+        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainQIHooked) {
+            g_SwapChainQIHooked = true;
+            void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
+            if (MH_CreateHook(*(scVt + 0), &hooked_SwapChainQueryInterface, reinterpret_cast<void**>(&orig_SwapChainQueryInterface)) == MH_OK) {
+                MH_EnableHook(*(scVt + 0));
+            }
+        }
         return hr;
     }
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
@@ -152,10 +194,10 @@ void InstallDeviceVTableHooks(void* pDev) {
     g_DeviceVTableHooked = true;
     void** vt = *reinterpret_cast<void***>(pDev);
 
-    if (MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport)) == MH_OK) {
-        MH_EnableHook(*(vt + 13));
-        Log("[HOOK] Installed Register X-Ray + CheckFeatureSupport Spoofer");
-    }
+    MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
+    MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
+    MH_EnableHook(MH_ALL_HOOKS);
+    Log("[HOOK] Installed Zero-NULL Device & SwapChain QueryInterface Shield");
 }
 
 D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
@@ -172,13 +214,20 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
     D3D_FEATURE_LEVEL nativeMax = DetectNativeMaxFeatureLevel(pAdapter);
     if (MinimumFeatureLevel > nativeMax) actualLevel = nativeMax;
 
-    HRESULT hr = orig_D3D12CreateDevice(pAdapter, actualLevel, riid, ppDevice);
+    // Always request base ID3D12Device first so riid=ID3D12Device5..10 never causes D3D12CreateDevice to fail!
+    ID3D12Device* pBaseDev = nullptr;
+    HRESULT hr = orig_D3D12CreateDevice(pAdapter, actualLevel, __uuidof(ID3D12Device), ppDevice ? reinterpret_cast<void**>(&pBaseDev) : nullptr);
     if (FAILED(hr) && actualLevel != D3D_FEATURE_LEVEL_11_0) {
-        hr = orig_D3D12CreateDevice(pAdapter, D3D_FEATURE_LEVEL_11_0, riid, ppDevice);
+        hr = orig_D3D12CreateDevice(pAdapter, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), ppDevice ? reinterpret_cast<void**>(&pBaseDev) : nullptr);
     }
 
-    if (SUCCEEDED(hr) && ppDevice && *ppDevice) {
-        InstallDeviceVTableHooks(*ppDevice);
+    if (SUCCEEDED(hr) && ppDevice && pBaseDev) {
+        InstallDeviceVTableHooks(pBaseDev);
+        if (FAILED(pBaseDev->QueryInterface(riid, ppDevice))) {
+            *ppDevice = pBaseDev;
+        } else {
+            pBaseDev->Release();
+        }
     }
     return hr;
 }
@@ -194,7 +243,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v2.6 (Register X-Ray at re9.exe + 0x16792b02) Attached ===");
+        Log("=== SpooferDLL v2.7 (Zero-NULL RCX COM QueryInterface Shield) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
