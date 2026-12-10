@@ -11,25 +11,22 @@
 
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
-typedef HRESULT(WINAPI* PFN_CreatePipelineState)(ID3D12Device2*, const D3D12_PIPELINE_STATE_STREAM_DESC*, REFIID, void**);
-typedef HRESULT(WINAPI* PFN_CreateCommandQueue)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
-typedef void(WINAPI* PFN_ExecuteCommandLists)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+typedef HRESULT(WINAPI* PFN_GetDeviceRemovedReason)(ID3D12Device*);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-typedef BOOL(WINAPI* PFN_TerminateProcess)(HANDLE, UINT);
+typedef HRESULT(WINAPI* PFN_Present1)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+typedef HRESULT(WINAPI* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
-PFN_CreatePipelineState orig_CreatePipelineState = nullptr;
-PFN_CreateCommandQueue orig_CreateCommandQueue = nullptr;
-PFN_ExecuteCommandLists orig_ExecuteCommandLists = nullptr;
+PFN_GetDeviceRemovedReason orig_GetDeviceRemovedReason = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
-PFN_TerminateProcess orig_TerminateProcess = nullptr;
+PFN_Present1 orig_Present1 = nullptr;
+PFN_ResizeBuffers orig_ResizeBuffers = nullptr;
 
 bool g_DeviceVTableHooked = false;
 bool g_DxgiHooked = false;
-bool g_QueueHooked = false;
-volatile LONG g_PsoCounter = 0;
+bool g_SwapChainHooked = false;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -47,7 +44,7 @@ std::string HexHr(HRESULT hr) {
 
 LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     DWORD code = pEx->ExceptionRecord->ExceptionCode;
-    if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
+    if (code == 0x406D1388 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     PVOID addr = pEx->ExceptionRecord->ExceptionAddress;
@@ -59,24 +56,38 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
         GetModuleFileNameA(hFaultMod, modName, MAX_PATH);
         offset = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(hFaultMod);
     }
-    if (std::string(modName) == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
+    std::string modStr(modName);
+    if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
     std::ostringstream oss;
-    oss << "[CRASH] Code=0x" << std::hex << code << " at " << modName << " + 0x" << offset;
+    oss << "[EXCEPTION] Code=0x" << std::hex << code << " at " << modStr << " + 0x" << offset;
     Log(oss.str());
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-BOOL WINAPI hooked_TerminateProcess(HANDLE hProcess, UINT uExitCode) {
-    if (hProcess == GetCurrentProcess()) {
-        Log("[TERMINATE] Game called TerminateProcess(" + std::to_string(uExitCode) + ") after PSO #" + std::to_string(g_PsoCounter));
-    }
-    return orig_TerminateProcess(hProcess, uExitCode);
-}
 DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
     if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         return DXGI_FORMAT_R8G8B8A8_UNORM;
     }
     return fmt;
+}
+
+HRESULT WINAPI hooked_Present1(IDXGISwapChain1* pThis, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pParams) {
+    static bool s_logged = false;
+    UINT safeFlags = PresentFlags & ~DXGI_PRESENT_ALLOW_TEARING;
+    HRESULT hr = orig_Present1(pThis, SyncInterval, safeFlags, pParams);
+    if (!s_logged || FAILED(hr)) {
+        s_logged = true;
+        Log("[DXGI] Present1 -> " + HexHr(hr));
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pThis, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) {
+    UINT safeFlags = SwapChainFlags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    DXGI_FORMAT safeFmt = ClampSwapChainFormat(NewFormat);
+    HRESULT hr = orig_ResizeBuffers(pThis, BufferCount, Width, Height, safeFmt, safeFlags);
+    Log("[DXGI] ResizeBuffers(" + std::to_string(Width) + "x" + std::to_string(Height) + ", Fmt=" + std::to_string(safeFmt) + ") -> " + HexHr(hr));
+    return hr;
 }
 
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
@@ -87,37 +98,22 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
         safeDesc.Format = ClampSwapChainFormat(safeDesc.Format);
         HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
         Log("[DXGI] CreateSwapChainForHwnd -> " + HexHr(hr));
+        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainHooked) {
+            g_SwapChainHooked = true;
+            void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
+            MH_CreateHook(*(scVt + 13), &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
+            MH_CreateHook(*(scVt + 22), &hooked_Present1, reinterpret_cast<void**>(&orig_Present1));
+            MH_EnableHook(MH_ALL_HOOKS);
+        }
         return hr;
     }
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
 }
 
-void WINAPI hooked_ExecuteCommandLists(ID3D12CommandQueue* pThis, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists) {
-    static bool s_firstExec = false;
-    if (!s_firstExec) {
-        s_firstExec = true;
-        Log("[GPU] First ExecuteCommandLists submitted (Num=" + std::to_string(NumCommandLists) + ")!");
-    }
-    orig_ExecuteCommandLists(pThis, NumCommandLists, ppCommandLists);
-}
-
-HRESULT WINAPI hooked_CreateCommandQueue(ID3D12Device* pThis, const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppQueue) {
-    HRESULT hr = orig_CreateCommandQueue(pThis, pDesc, riid, ppQueue);
-    if (SUCCEEDED(hr) && ppQueue && *ppQueue && !g_QueueHooked) {
-        g_QueueHooked = true;
-        void** qVt = *reinterpret_cast<void***>(*ppQueue);
-        if (MH_CreateHook(*(qVt + 10), &hooked_ExecuteCommandLists, reinterpret_cast<void**>(&orig_ExecuteCommandLists)) == MH_OK) {
-            MH_EnableHook(*(qVt + 10));
-        }
-    }
-    return hr;
-}
-
-HRESULT WINAPI hooked_CreatePipelineState(ID3D12Device2* pThis, const D3D12_PIPELINE_STATE_STREAM_DESC* pDesc, REFIID riid, void** ppPSO) {
-    LONG idx = InterlockedIncrement(&g_PsoCounter);
-    HRESULT hr = orig_CreatePipelineState(pThis, pDesc, riid, ppPSO);
+HRESULT WINAPI hooked_GetDeviceRemovedReason(ID3D12Device* pThis) {
+    HRESULT hr = orig_GetDeviceRemovedReason(pThis);
     if (FAILED(hr)) {
-        Log("[FAIL] PSO #" + std::to_string(idx) + " failed -> " + HexHr(hr));
+        Log("[GPU-TDR] GetDeviceRemovedReason -> " + HexHr(hr));
     }
     return hr;
 }
@@ -139,6 +135,7 @@ void InstallRealSystemDxgiHooks() {
         pFac2->Release();
     }
 }
+
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
@@ -190,16 +187,10 @@ void InstallDeviceVTableHooks(void* pDev) {
     g_DeviceVTableHooked = true;
     void** vt = *reinterpret_cast<void***>(pDev);
 
-    MH_CreateHook(*(vt + 8), &hooked_CreateCommandQueue, reinterpret_cast<void**>(&orig_CreateCommandQueue));
     MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
-    ID3D12Device2* pDev2 = nullptr;
-    if (SUCCEEDED(static_cast<IUnknown*>(pDev)->QueryInterface(__uuidof(ID3D12Device2), reinterpret_cast<void**>(&pDev2))) && pDev2) {
-        void** vt2 = *reinterpret_cast<void***>(pDev2);
-        MH_CreateHook(*(vt2 + 47), &hooked_CreatePipelineState, reinterpret_cast<void**>(&orig_CreatePipelineState));
-        pDev2->Release();
-    }
+    MH_CreateHook(*(vt + 37), &hooked_GetDeviceRemovedReason, reinterpret_cast<void**>(&orig_GetDeviceRemovedReason));
     MH_EnableHook(MH_ALL_HOOKS);
-    Log("[HOOK] Installed PSO + ExecuteCommandLists + VEH Driver Crash Catcher");
+    Log("[HOOK] Installed TDR + Present1 + C++ Exception Catcher");
 }
 
 D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
@@ -238,14 +229,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v2.3 (PSO Counter + ExecuteCommandLists + VEH Driver Tracer) Attached ===");
+        Log("=== SpooferDLL v2.4 (C++ Throw + TDR + Present1 Tracer) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
             }
-            MH_CreateHookApi(L"kernelbase.dll", "TerminateProcess", &hooked_TerminateProcess, reinterpret_cast<void**>(&orig_TerminateProcess));
             MH_EnableHook(MH_ALL_HOOKS);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
@@ -253,3 +243,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
+
