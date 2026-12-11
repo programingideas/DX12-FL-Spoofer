@@ -22,7 +22,11 @@ jobs:
           if not exist release mkdir release
           if not exist release\vkd3d mkdir release\vkd3d
           for /r Launcher %%f in (*.cpp) do @if /i not "%%~nxf"=="dllmain.cpp" if /i not "%%~nxf"=="dxgi.cpp" cl /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE "%%f" user32.lib gdi32.lib comdlg32.lib shell32.lib advapi32.lib /Fe:release\Launcher.exe
-          cl /O2 /LD /EHsc /std:c++17 /I"Launcher\SpooferDLL\minhook\include" Launcher\SpooferDLL\dllmain.cpp Launcher\SpooferDLL\minhook\src\*.c Launcher\SpooferDLL\minhook\src\hde\*.c user32.lib /Fe:release\SpooferDLL.dll > release\cl_spoofer.log 2>&1
+          set "MH_INC=."
+          for /r %%f in (MinHook.h) do if exist "%%f" set "MH_INC=%%~dpf"
+          set "C_SRCS="
+          for /r %%f in (*.c) do call set "C_SRCS=%%C_SRCS%% "%%f""
+          cl /O2 /LD /EHsc /std:c++17 /I"%MH_INC%" Launcher\SpooferDLL\dllmain.cpp %C_SRCS% user32.lib /Fe:release\SpooferDLL.dll > release\cl_spoofer.log 2>&1
           type release\cl_spoofer.log
           cl /O2 /LD /EHsc /std:c++17 Launcher\VkDxgi\dxgi.cpp Launcher\VkDxgi\dxgi.def user32.lib gdi32.lib d3d11.lib /Fe:release\vkd3d\dxgi.dll
 
@@ -31,3 +35,4 @@ jobs:
         with:
           name: DX12-Spoofer-Suite
           path: release/
+
