@@ -10,6 +10,18 @@
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 
+// Explicit raw GUIDs for ID3D12Device1..ID3D12Device10 (including {0742a90b-c387-483f-b946-30a7e4e61458}!)
+static const GUID kIID_ID3D12Device1  = { 0x77acce80, 0x638e, 0x4e65, { 0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e } };
+static const GUID kIID_ID3D12Device2  = { 0x30baa41e, 0xb15b, 0x475c, { 0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28 } };
+static const GUID kIID_ID3D12Device3  = { 0x81dadc15, 0x2bad, 0x4392, { 0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98 } };
+static const GUID kIID_ID3D12Device4  = { 0xe865df17, 0xa9ee, 0x46f9, { 0xa4, 0x63, 0x30, 0x98, 0x31, 0x5a, 0xa2, 0xe5 } };
+static const GUID kIID_ID3D12Device5  = { 0x0742a90b, 0xc387, 0x483f, { 0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58 } };
+static const GUID kIID_ID3D12Device6  = { 0xc70b221b, 0x40e4, 0x4a17, { 0x89, 0xaf, 0x02, 0x5a, 0x07, 0x27, 0xa6, 0xdc } };
+static const GUID kIID_ID3D12Device7  = { 0x5c014b53, 0x68a1, 0x4b9b, { 0x8b, 0xd1, 0xdd, 0x60, 0x46, 0xb9, 0x35, 0x8b } };
+static const GUID kIID_ID3D12Device8  = { 0x9218e6bb, 0xf944, 0x4f7e, { 0xa7, 0x5c, 0xb1, 0xb2, 0xc7, 0xb7, 0x01, 0xf3 } };
+static const GUID kIID_ID3D12Device9  = { 0x4c80e962, 0xf032, 0x4f60, { 0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c } };
+static const GUID kIID_ID3D12Device10 = { 0x517f8718, 0xaa66, 0x49f9, { 0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31 } };
+
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
 typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
@@ -21,13 +33,11 @@ PFN_D3D12CreateDevice orig_SlD3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
-PFN_QueryInterface orig_SwapChainQueryInterface = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
 
 bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
-bool g_SwapChainQIHooked = false;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -40,19 +50,6 @@ void Log(const std::string& msg) {
 std::string HexHr(HRESULT hr) {
     std::ostringstream oss;
     oss << "0x" << std::hex << static_cast<unsigned int>(hr);
-    return oss.str();
-}
-
-std::string GuidToStr(REFIID riid) {
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0')
-        << "{" << std::setw(8) << riid.Data1 << "-"
-        << std::setw(4) << riid.Data2 << "-"
-        << std::setw(4) << riid.Data3 << "-"
-        << std::setw(2) << (int)riid.Data4[0] << std::setw(2) << (int)riid.Data4[1] << "-"
-        << std::setw(2) << (int)riid.Data4[2] << std::setw(2) << (int)riid.Data4[3]
-        << std::setw(2) << (int)riid.Data4[4] << std::setw(2) << (int)riid.Data4[5]
-        << std::setw(2) << (int)riid.Data4[6] << std::setw(2) << (int)riid.Data4[7] << "}";
     return oss.str();
 }
 
@@ -82,52 +79,34 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-bool IsDeviceOrSwapChainGuid(REFIID riid) {
-    return (riid == __uuidof(ID3D12Device1) || riid == __uuidof(ID3D12Device2) || riid == __uuidof(ID3D12Device3) ||
-            riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == __uuidof(ID3D12Device6) ||
-            riid == __uuidof(ID3D12Device7) || riid == __uuidof(ID3D12Device8) || riid == __uuidof(ID3D12Device9) ||
-            riid == __uuidof(ID3D12Device10) || riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
-            riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4));
+bool IsTargetDeviceGuid(REFIID riid) {
+    return (InlineIsEqualGUID(riid, kIID_ID3D12Device1) || InlineIsEqualGUID(riid, kIID_ID3D12Device2) ||
+            InlineIsEqualGUID(riid, kIID_ID3D12Device3) || InlineIsEqualGUID(riid, kIID_ID3D12Device4) ||
+            InlineIsEqualGUID(riid, kIID_ID3D12Device5) || InlineIsEqualGUID(riid, kIID_ID3D12Device6) ||
+            InlineIsEqualGUID(riid, kIID_ID3D12Device7) || InlineIsEqualGUID(riid, kIID_ID3D12Device8) ||
+            InlineIsEqualGUID(riid, kIID_ID3D12Device9) || InlineIsEqualGUID(riid, kIID_ID3D12Device10));
 }
 
 HRESULT WINAPI hooked_DeviceQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
     HRESULT hr = orig_DeviceQueryInterface(pThis, riid, ppv);
-    if (FAILED(hr) && ppv) {
-        if (IsDeviceOrSwapChainGuid(riid)) {
-            pThis->AddRef();
-            *ppv = pThis;
-            Log("[HOOK] Spoofed Core Device QI -> " + GuidToStr(riid));
-            return S_OK;
-        }
-        Log("[QI-FAIL] Core Device QI -> " + GuidToStr(riid));
+    if (FAILED(hr) && ppv && IsTargetDeviceGuid(riid)) {
+        pThis->AddRef();
+        *ppv = pThis;
+        static bool s_logged = false;
+        if (!s_logged) { s_logged = true; Log("[HOOK] Spoofed {0742a90b-...} ID3D12Device5..10 QueryInterface -> S_OK!"); }
+        return S_OK;
     }
     return hr;
 }
 
 HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
     HRESULT hr = orig_SlDeviceQueryInterface(pThis, riid, ppv);
-    if (FAILED(hr) && ppv) {
-        if (IsDeviceOrSwapChainGuid(riid)) {
-            pThis->AddRef();
-            *ppv = pThis;
-            Log("[HOOK] Spoofed Streamline Device QI -> " + GuidToStr(riid));
-            return S_OK;
-        }
-        Log("[QI-FAIL] Streamline Device QI -> " + GuidToStr(riid));
-    }
-    return hr;
-}
-
-HRESULT WINAPI hooked_SwapChainQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
-    HRESULT hr = orig_SwapChainQueryInterface(pThis, riid, ppv);
-    if (FAILED(hr) && ppv) {
-        if (IsDeviceOrSwapChainGuid(riid)) {
-            pThis->AddRef();
-            *ppv = pThis;
-            Log("[HOOK] Spoofed SwapChain QI -> " + GuidToStr(riid));
-            return S_OK;
-        }
-        Log("[QI-FAIL] SwapChain QI -> " + GuidToStr(riid));
+    if (FAILED(hr) && ppv && IsTargetDeviceGuid(riid)) {
+        pThis->AddRef();
+        *ppv = pThis;
+        static bool s_logged = false;
+        if (!s_logged) { s_logged = true; Log("[HOOK] Spoofed Streamline {0742a90b-...} ID3D12Device5..10 QueryInterface -> S_OK!"); }
+        return S_OK;
     }
     return hr;
 }
@@ -147,13 +126,6 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
         safeDesc.Format = ClampSwapChainFormat(safeDesc.Format);
         HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
         Log("[DXGI] CreateSwapChainForHwnd -> " + HexHr(hr));
-        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainQIHooked) {
-            g_SwapChainQIHooked = true;
-            void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
-            if (MH_CreateHook(*(scVt + 0), &hooked_SwapChainQueryInterface, reinterpret_cast<void**>(&orig_SwapChainQueryInterface)) == MH_OK) {
-                MH_EnableHook(*(scVt + 0));
-            }
-        }
         return hr;
     }
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
@@ -248,7 +220,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed Core Device QI + CheckFeatureSupport Shield");
+        Log("[HOOK] Installed Explicit {0742a90b-...} ID3D12Device5..10 Spoofer");
     }
     return hr;
 }
@@ -260,7 +232,6 @@ HRESULT WINAPI hooked_SlD3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL 
         void** slVt = *reinterpret_cast<void***>(*ppDevice);
         if (MH_CreateHook(*(slVt + 0), &hooked_SlDeviceQueryInterface, reinterpret_cast<void**>(&orig_SlDeviceQueryInterface)) == MH_OK) {
             MH_EnableHook(*(slVt + 0));
-            Log("[HOOK] Installed Streamline Proxy Device QI Shield!");
         }
     }
     return hr;
@@ -277,7 +248,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v2.8 (Streamline + Core Device & SwapChain QI Shield) Attached ===");
+        Log("=== SpooferDLL v2.9 (Explicit {0742a90b-...} ID3D12Device5..10 Spoof) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
@@ -292,3 +263,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
+
