@@ -5,7 +5,6 @@
 #include <string>
 #include <sstream>
 #include <iomanip>
-#include <cstring>
 #include "MinHook.h"
 
 #pragma comment(lib, "d3d12.lib")
@@ -27,20 +26,16 @@ typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, v
 typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-typedef HRESULT(WINAPI* PFN_GetDesc1)(IDXGISwapChain1*, DXGI_SWAP_CHAIN_DESC1*);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
-PFN_GetDesc1 orig_GetDesc1 = nullptr;
 
 bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
-bool g_SwapChainHooked = false;
-DXGI_FORMAT g_OrigSwapChainFormat = DXGI_FORMAT_UNKNOWN;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -74,11 +69,10 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
-    // Recover from empty hash-bucket lookup (RCX=0 at re9.exe + 0x16792b02) by skipping the 14-byte bucket loop
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
-        static int s_recovered = 0;
-        if (s_recovered < 5) {
-            s_recovered++;
+        static int s_rec = 0;
+        if (s_rec < 5) {
+            s_rec++;
             Log("[RECOVER] Skipped empty hash bucket (RCX=0) at re9.exe + 0x16792b02!");
         }
         ctx->Rip += 14;
@@ -93,16 +87,12 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-bool SameGuid(REFIID a, const GUID& b) {
-    return std::memcmp(&a, &b, sizeof(GUID)) == 0;
-}
-
 bool IsTargetDeviceGuid(REFIID riid) {
-    return (SameGuid(riid, kIID_ID3D12Device1) || SameGuid(riid, kIID_ID3D12Device2) ||
-            SameGuid(riid, kIID_ID3D12Device3) || SameGuid(riid, kIID_ID3D12Device4) ||
-            SameGuid(riid, kIID_ID3D12Device5) || SameGuid(riid, kIID_ID3D12Device6) ||
-            SameGuid(riid, kIID_ID3D12Device7) || SameGuid(riid, kIID_ID3D12Device8) ||
-            SameGuid(riid, kIID_ID3D12Device9) || SameGuid(riid, kIID_ID3D12Device10));
+    return (InlineIsEqualGUID(riid, kIID_ID3D12Device1) || InlineIsEqualGUID(riid, kIID_ID3D12Device2) ||
+            InlineIsEqualGUID(riid, kIID_ID3D12Device3) || InlineIsEqualGUID(riid, kIID_ID3D12Device4) ||
+            InlineIsEqualGUID(riid, kIID_ID3D12Device5) || InlineIsEqualGUID(riid, kIID_ID3D12Device6) ||
+            InlineIsEqualGUID(riid, kIID_ID3D12Device7) || InlineIsEqualGUID(riid, kIID_ID3D12Device8) ||
+            InlineIsEqualGUID(riid, kIID_ID3D12Device9) || InlineIsEqualGUID(riid, kIID_ID3D12Device10));
 }
 
 HRESULT WINAPI hooked_DeviceQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
@@ -125,14 +115,6 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
     return hr;
 }
 
-HRESULT WINAPI hooked_GetDesc1(IDXGISwapChain1* pThis, DXGI_SWAP_CHAIN_DESC1* pDesc) {
-    HRESULT hr = orig_GetDesc1(pThis, pDesc);
-    if (SUCCEEDED(hr) && pDesc && g_OrigSwapChainFormat != DXGI_FORMAT_UNKNOWN) {
-        pDesc->Format = g_OrigSwapChainFormat;
-    }
-    return hr;
-}
-
 DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
     if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         return DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -143,19 +125,12 @@ DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
     if (pDesc) {
-        g_OrigSwapChainFormat = pDesc->Format;
+        DXGI_FORMAT origFmt = pDesc->Format;
         DXGI_SWAP_CHAIN_DESC1 safeDesc = *pDesc;
         safeDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         safeDesc.Format = ClampSwapChainFormat(safeDesc.Format);
         HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-        Log("[DXGI] CreateSwapChainForHwnd(origFmt=" + std::to_string(g_OrigSwapChainFormat) + ", safeFmt=" + std::to_string(safeDesc.Format) + ") -> " + HexHr(hr));
-        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainHooked) {
-            g_SwapChainHooked = true;
-            void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
-            if (MH_CreateHook(*(scVt + 18), &hooked_GetDesc1, reinterpret_cast<void**>(&orig_GetDesc1)) == MH_OK) {
-                MH_EnableHook(*(scVt + 18));
-            }
-        }
+        Log("[DXGI] CreateSwapChainForHwnd(origFmt=" + std::to_string(origFmt) + ", safeFmt=" + std::to_string(safeDesc.Format) + ") -> " + HexHr(hr));
         return hr;
     }
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
@@ -250,7 +225,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed GetDesc1 Consistency + 0x16792b02 Empty-Bucket Recovery");
+        Log("[HOOK] Installed v3.2 0x16792b02 Empty-Bucket Recovery");
     }
     return hr;
 }
@@ -278,7 +253,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.1.2 (GetDesc1 + 0x16792b02 Empty-Bucket Recovery) Attached ===");
+        Log("=== SpooferDLL v3.2 (0x16792b02 Empty-Bucket Recovery) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
