@@ -74,12 +74,12 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
-    const BYTE* ip = reinterpret_cast<const BYTE*>(addr);
-    if (code == 0xC0000005 && ctx->Rcx == 0 && ip[0] == 0x48 && ip[1] == 0x8B && ip[2] == 0x09 && ip[3] == 0x48 && ip[4] == 0x39) {
+    // Recover from empty hash-bucket lookup (RCX=0 at re9.exe + 0x16792b02) by skipping the 14-byte bucket loop
+    if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
         static int s_recovered = 0;
         if (s_recovered < 5) {
             s_recovered++;
-            Log("[RECOVER] Recovered empty hash-bucket lookup (RCX=0) at offset + 0x" + HexHr(static_cast<HRESULT>(offset)));
+            Log("[RECOVER] Skipped empty hash bucket (RCX=0) at re9.exe + 0x16792b02!");
         }
         ctx->Rip += 14;
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -250,7 +250,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed SwapChain GetDesc1 Consistency + Empty-Bucket VEH Guard");
+        Log("[HOOK] Installed GetDesc1 Consistency + 0x16792b02 Empty-Bucket Recovery");
     }
     return hr;
 }
@@ -278,14 +278,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.1.1 (Clean std::memcmp + Empty-Bucket VEH Guard) Attached ===");
+        Log("=== SpooferDLL v3.1.2 (GetDesc1 + 0x16792b02 Empty-Bucket Recovery) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
             }
-            MH_CreateHookApi(L"sl.interposer.dll", "D3D12CreateDevice", &hooked_SlD3D12CreateDevice, reinterpret_cast<void**>(&orig_SlD12CreateDevice));
+            MH_CreateHookApi(L"sl.interposer.dll", "D3D12CreateDevice", &hooked_SlD3D12CreateDevice, reinterpret_cast<void**>(&orig_SlD3D12CreateDevice));
             MH_EnableHook(MH_ALL_HOOKS);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
