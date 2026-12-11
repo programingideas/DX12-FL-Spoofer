@@ -1,7 +1,43 @@
+name: Build DX12 Spoofer Suite
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build Launcher GUI
+        run: dotnet publish Launcher/Launcher.csproj -c Release -r win-x64 --self-contained false -o release
+
       - name: Build SpooferDLL
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          mkdir release
+          if not exist release mkdir release
           cl /O2 /LD /EHsc /std:c++17 /I"Launcher\SpooferDLL\minhook\include" Launcher\SpooferDLL\dllmain.cpp Launcher\SpooferDLL\minhook\src\*.c Launcher\SpooferDLL\minhook\src\hde\*.c user32.lib /Fe:release\SpooferDLL.dll > release\cl_spoofer.log 2>&1
           type release\cl_spoofer.log
+
+      - name: Build VkDxgi Bridge
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if not exist release\vkd3d mkdir release\vkd3d
+          cl /O2 /LD /EHsc /std:c++17 Launcher\VkDxgi\dxgi.cpp Launcher\VkDxgi\dxgi.def user32.lib gdi32.lib d3d11.lib /Fe:release\vkd3d\dxgi.dll
+
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DX12-Spoofer-Suite
+          path: release/
