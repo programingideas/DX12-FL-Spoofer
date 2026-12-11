@@ -19,7 +19,11 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Build Launcher GUI
-        run: dotnet publish Launcher/Launcher/Launcher.csproj -c Release -r win-x64 --self-contained false -o release
+        shell: pwsh
+        run: |
+          $proj = Get-ChildItem -Recurse -Filter *.csproj | Select-Object -First 1
+          Write-Host "Building $($proj.FullName)"
+          dotnet publish $proj.FullName -c Release -r win-x64 --self-contained false -o release
 
       - name: Build SpooferDLL
         shell: cmd
@@ -41,3 +45,4 @@ jobs:
         with:
           name: DX12-Spoofer-Suite
           path: release/
+
