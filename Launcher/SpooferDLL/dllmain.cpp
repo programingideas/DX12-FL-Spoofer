@@ -69,20 +69,16 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
-    if (code == 0xC0000005 && ctx->Rcx == 0 && (offset == 0x16792b02 || offset == 0x16792b10)) {
-        const BYTE* codePtr = reinterpret_cast<const BYTE*>(addr);
-        std::ostringstream bss;
-        bss << "[BYTES @" << std::hex << offset << "] ";
-        for (int i = 0; i < 32; ++i) {
-            int val = codePtr[i];
-            if (val < 16) bss << "0";
-            bss << std::hex << val << " ";
+    // Exact instruction-level recovery: at +0x16792b02 (+29 bytes = 0x16792b1f = 'ret' c3), return RAX=0!
+    if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
+        static int s_rec = 0;
+        if (s_rec < 5) {
+            s_rec++;
+            Log("[RAGE-FIX] Empty bucket (RCX=0) at 0x16792b02 -> RAX=0, Rip += 29 (ret)!");
         }
-        Log(bss.str());
-        if (offset == 0x16792b02) {
-            ctx->Rip += 14;
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
+        ctx->Rax = 0;
+        ctx->Rip += 29;
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
 
     ULONG_PTR faultAddr = (pEx->ExceptionRecord->NumberParameters >= 2) ? pEx->ExceptionRecord->ExceptionInformation[1] : 0;
@@ -230,7 +226,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v3.6 Byte Dump at 0x16792b10");
+        Log("[HOOK] Installed v3.7 Exact +29 'ret' Recovery");
     }
     return hr;
 }
@@ -258,7 +254,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.6 (Byte Dump at 0x16792b10) Attached ===");
+        Log("=== SpooferDLL v3.7 (Exact +29 'ret' Recovery at 0x16792b1f) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
