@@ -53,7 +53,7 @@ std::string HexHr(HRESULT hr) {
 
 LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     DWORD code = pEx->ExceptionRecord->ExceptionCode;
-    if (code == 0x406D1388 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
+    if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     PVOID addr = pEx->ExceptionRecord->ExceptionAddress;
@@ -69,13 +69,7 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
-    // Exact instruction-level recovery: at +0x16792b02 (+29 bytes = 0x16792b1f = 'ret' c3), return RAX=0!
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
-        static int s_rec = 0;
-        if (s_rec < 5) {
-            s_rec++;
-            Log("[RAGE-FIX] Empty bucket (RCX=0) at 0x16792b02 -> RAX=0, Rip += 29 (ret)!");
-        }
         ctx->Rax = 0;
         ctx->Rip += 29;
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -169,34 +163,17 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     }
     else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
         auto* pSM = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
-        D3D_SHADER_MODEL targetSM = static_cast<D3D_SHADER_MODEL>(0x66);
-        if (FAILED(hr) || pSM->HighestShaderModel < targetSM) { pSM->HighestShaderModel = targetSM; hr = S_OK; }
+        // Use SM 6.0 (0x60) instead of SM 6.6 so RE9 avoids unsupported WaveOps/SM6.6 instructions that hang Maxwell 1.0!
+        if (FAILED(hr) || pSM->HighestShaderModel < D3D_SHADER_MODEL_6_0) { pSM->HighestShaderModel = D3D_SHADER_MODEL_6_0; hr = S_OK; }
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1 && SUCCEEDED(hr)) {
         auto* pOpts1 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pFeatureSupportData);
-        pOpts1->WaveOps = TRUE;
-        if (pOpts1->WaveLaneCountMin < 32) pOpts1->WaveLaneCountMin = 32;
-        if (pOpts1->WaveLaneCountMax < 32) pOpts1->WaveLaneCountMax = 32;
-    }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS3 && SUCCEEDED(hr)) {
-        auto* pOpts3 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(pFeatureSupportData);
-        pOpts3->CastingFullyTypedFormatSupported = TRUE;
-    }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS4 && SUCCEEDED(hr)) {
-        auto* pOpts4 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4*>(pFeatureSupportData);
-        pOpts4->MSAA64KBAlignedTextureSupported = TRUE;
-        if (pOpts4->SharedResourceCompatibilityTier < D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1) pOpts4->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1;
+        pOpts1->WaveOps = FALSE;
+        pOpts1->Int64ShaderOps = FALSE;
     }
     else if (Feature == D3D12_FEATURE_ROOT_SIGNATURE && SUCCEEDED(hr)) {
         auto* pRS = static_cast<D3D12_FEATURE_DATA_ROOT_SIGNATURE*>(pFeatureSupportData);
         if (pRS->HighestVersion < D3D_ROOT_SIGNATURE_VERSION_1_1) pRS->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS12) {
-        auto* pOpts12 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12*>(pFeatureSupportData);
-        if (FAILED(hr) || !pOpts12->RelaxedFormatCastingSupported) {
-            pOpts12->RelaxedFormatCastingSupported = TRUE;
-            hr = S_OK;
-        }
     }
     return hr;
 }
@@ -226,7 +203,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v3.7 Exact +29 'ret' Recovery");
+        Log("[HOOK] Installed v3.8 SM6.0 + WaveOps=FALSE Maxwell Anti-Hang");
     }
     return hr;
 }
@@ -254,7 +231,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.7 (Exact +29 'ret' Recovery at 0x16792b1f) Attached ===");
+        Log("=== SpooferDLL v3.8 (SM6.0 + WaveOps=FALSE Maxwell Anti-Hang) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
