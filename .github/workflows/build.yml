@@ -1,39 +1,7 @@
-name: Build DX12-FL-Spoofer
-
-on:
-  push:
-    branches: [ main ]
-  workflow_dispatch:
-
-jobs:
-  build:
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout Repo
-        uses: actions/checkout@v4
-
-      - name: Fetch MinHook Dependency
-        uses: actions/checkout@v4
-        with:
-          repository: TsudaKageyu/minhook
-          path: deps/minhook
-
-      - name: Setup MSVC Compiler
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Compile Launcher, SpooferDLL, and Native VkDxgi
+      - name: Build SpooferDLL
         shell: cmd
         run: |
-          mkdir build\vkd3d
-          cl /O2 /EHsc /std:c++17 Launcher\main.cpp /Fe:build\Launcher.exe
-          cl /O2 /EHsc /std:c++17 /LD /I deps\minhook\include Launcher\SpooferDLL\dllmain.cpp deps\minhook\src\*.c deps\minhook\src\hde\*.c /Fe:build\SpooferDLL.dll user32.lib
-          cl /O2 /EHsc /std:c++17 /LD Launcher\VkDxgi\dxgi.cpp Launcher\VkDxgi\dxgi.def /Fe:build\vkd3d\dxgi.dll user32.lib dxguid.lib
-
-      - name: Upload Compiled Release Zip
-        uses: actions/upload-artifact@v4
-        with:
-          name: DX12-FL-Spoofer-v0.7-Win64
-          path: build/
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          mkdir release
+          cl /O2 /LD /EHsc /std:c++17 /I"Launcher\SpooferDLL\minhook\include" Launcher\SpooferDLL\dllmain.cpp Launcher\SpooferDLL\minhook\src\*.c Launcher\SpooferDLL\minhook\src\hde\*.c user32.lib /Fe:release\SpooferDLL.dll > release\cl_spoofer.log 2>&1
+          type release\cl_spoofer.log
