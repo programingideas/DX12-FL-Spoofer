@@ -10,7 +10,6 @@
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 
-// Explicit raw GUIDs for ID3D12Device1..ID3D12Device10 (including {0742a90b-c387-483f-b946-30a7e4e61458}!)
 static const GUID kIID_ID3D12Device1  = { 0x77acce80, 0x638e, 0x4e65, { 0x88, 0x95, 0xc1, 0xf2, 0x33, 0x86, 0x86, 0x3e } };
 static const GUID kIID_ID3D12Device2  = { 0x30baa41e, 0xb15b, 0x475c, { 0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28 } };
 static const GUID kIID_ID3D12Device3  = { 0x81dadc15, 0x2bad, 0x4392, { 0x93, 0xc5, 0x10, 0x13, 0x45, 0xc4, 0xaa, 0x98 } };
@@ -33,11 +32,13 @@ PFN_D3D12CreateDevice orig_SlD3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
+PFN_QueryInterface orig_SwapChainQueryInterface = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
 
 bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
+bool g_SwapChainQIHooked = false;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -50,6 +51,19 @@ void Log(const std::string& msg) {
 std::string HexHr(HRESULT hr) {
     std::ostringstream oss;
     oss << "0x" << std::hex << static_cast<unsigned int>(hr);
+    return oss.str();
+}
+
+std::string GuidToStr(REFIID riid) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0')
+        << "{" << std::setw(8) << riid.Data1 << "-"
+        << std::setw(4) << riid.Data2 << "-"
+        << std::setw(4) << riid.Data3 << "-"
+        << std::setw(2) << (int)riid.Data4[0] << std::setw(2) << (int)riid.Data4[1] << "-"
+        << std::setw(2) << (int)riid.Data4[2] << std::setw(2) << (int)riid.Data4[3]
+        << std::setw(2) << (int)riid.Data4[4] << std::setw(2) << (int)riid.Data4[5]
+        << std::setw(2) << (int)riid.Data4[6] << std::setw(2) << (int)riid.Data4[7] << "}";
     return oss.str();
 }
 
@@ -74,7 +88,11 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     PCONTEXT ctx = pEx->ContextRecord;
     std::ostringstream oss;
     oss << "[EXCEPTION] Code=0x" << std::hex << code << " at " << modStr << " + 0x" << offset
-        << " | FaultAddr=0x" << faultAddr << " | RCX=0x" << ctx->Rcx;
+        << " | FaultAddr=0x" << faultAddr << " | RCX=0x" << ctx->Rcx << " | Bytes=";
+    const BYTE* codePtr = reinterpret_cast<const BYTE*>(addr);
+    for (int i = -16; i < 16; ++i) {
+        oss << std::setw(2) << std::setfill('0') << static_cast<int>(*(codePtr + i)) << " ";
+    }
     Log(oss.str());
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -92,8 +110,6 @@ HRESULT WINAPI hooked_DeviceQueryInterface(IUnknown* pThis, REFIID riid, void** 
     if (FAILED(hr) && ppv && IsTargetDeviceGuid(riid)) {
         pThis->AddRef();
         *ppv = pThis;
-        static bool s_logged = false;
-        if (!s_logged) { s_logged = true; Log("[HOOK] Spoofed {0742a90b-...} ID3D12Device5..10 QueryInterface -> S_OK!"); }
         return S_OK;
     }
     return hr;
@@ -104,9 +120,21 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
     if (FAILED(hr) && ppv && IsTargetDeviceGuid(riid)) {
         pThis->AddRef();
         *ppv = pThis;
-        static bool s_logged = false;
-        if (!s_logged) { s_logged = true; Log("[HOOK] Spoofed Streamline {0742a90b-...} ID3D12Device5..10 QueryInterface -> S_OK!"); }
         return S_OK;
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_SwapChainQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
+    HRESULT hr = orig_SwapChainQueryInterface(pThis, riid, ppv);
+    if (FAILED(hr) && ppv) {
+        Log("[SC-QI-FAIL] SwapChain QI failed for GUID: " + GuidToStr(riid));
+        if (riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
+            riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4)) {
+            pThis->AddRef();
+            *ppv = pThis;
+            return S_OK;
+        }
     }
     return hr;
 }
@@ -125,7 +153,16 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
         safeDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         safeDesc.Format = ClampSwapChainFormat(safeDesc.Format);
         HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-        Log("[DXGI] CreateSwapChainForHwnd -> " + HexHr(hr));
+        std::ostringstream oss;
+        oss << "[DXGI] CreateSwapChainForHwnd -> " << HexHr(hr) << " ppSwapChain=" << (ppSwapChain ? *ppSwapChain : nullptr);
+        Log(oss.str());
+        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainQIHooked) {
+            g_SwapChainQIHooked = true;
+            void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
+            if (MH_CreateHook(*(scVt + 0), &hooked_SwapChainQueryInterface, reinterpret_cast<void**>(&orig_SwapChainQueryInterface)) == MH_OK) {
+                MH_EnableHook(*(scVt + 0));
+            }
+        }
         return hr;
     }
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
@@ -220,7 +257,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed Explicit {0742a90b-...} ID3D12Device5..10 Spoofer");
+        Log("[HOOK] Installed SwapChain QI Shield + CodeByte X-Ray");
     }
     return hr;
 }
@@ -248,7 +285,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v2.9 (Explicit {0742a90b-...} ID3D12Device5..10 Spoof) Attached ===");
+        Log("=== SpooferDLL v3.0 (SwapChain QI Shield + Instruction Byte X-Ray) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
