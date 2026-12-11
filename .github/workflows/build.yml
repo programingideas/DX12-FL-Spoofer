@@ -19,7 +19,7 @@ jobs:
           dotnet-version: '8.0.x'
 
       - name: Build Launcher GUI
-        run: dotnet publish Launcher/Launcher.csproj -c Release -r win-x64 --self-contained false -o release
+        run: dotnet publish Launcher/Launcher/Launcher.csproj -c Release -r win-x64 --self-contained false -o release
 
       - name: Build SpooferDLL
         shell: cmd
