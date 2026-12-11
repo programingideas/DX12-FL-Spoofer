@@ -68,14 +68,26 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     std::string modStr(modName);
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
-    ULONG_PTR faultAddr = (pEx->ExceptionRecord->NumberParameters >= 2) ? pEx->ExceptionRecord->ExceptionInformation[1] : 0;
     PCONTEXT ctx = pEx->ContextRecord;
+    // Skip the 14-byte empty hash-bucket linked-list loop at re9.exe + 0x16792b02 when RCX == 0!
+    if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
+        static int s_rec = 0;
+        if (s_rec < 5) {
+            s_rec++;
+            Log("[RAGE-FIX] Bypassed empty hash bucket (RCX=0) at re9.exe + 0x16792b02 -> Rip += 14!");
+        }
+        ctx->Rip += 14;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    ULONG_PTR faultAddr = (pEx->ExceptionRecord->NumberParameters >= 2) ? pEx->ExceptionRecord->ExceptionInformation[1] : 0;
     std::ostringstream oss;
     oss << "[EXCEPTION] Code=0x" << std::hex << code << " at " << modStr << " + 0x" << offset
         << " | FaultAddr=0x" << faultAddr << " | RCX=0x" << ctx->Rcx;
     Log(oss.str());
     return EXCEPTION_CONTINUE_SEARCH;
 }
+
 bool SameGuid(const GUID& a, const GUID& b) {
     return a.Data1 == b.Data1 && a.Data2 == b.Data2 && a.Data3 == b.Data3 &&
            a.Data4[0] == b.Data4[0] && a.Data4[1] == b.Data4[1] &&
@@ -141,6 +153,7 @@ void InstallRealSystemDxgiHooks() {
         pFac2->Release();
     }
 }
+
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
@@ -212,7 +225,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v3.4 Preserved-Fmt24 + QI Shield");
+        Log("[HOOK] Installed v3.5 Live Rip += 14 Empty-Bucket Execution Guard");
     }
     return hr;
 }
@@ -240,7 +253,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.4 (Preserved Fmt=24 + QI Shield) Attached ===");
+        Log("=== SpooferDLL v3.5 (Live 0x16792b02 Empty-Bucket Execution Guard) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
@@ -255,3 +268,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
+
