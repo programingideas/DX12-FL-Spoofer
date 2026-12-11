@@ -13,10 +13,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Build All Binaries
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           if not exist release mkdir release
           if not exist release\vkd3d mkdir release\vkd3d
           for /r Launcher %%f in (*.cpp) do @if /i not "%%~nxf"=="dllmain.cpp" if /i not "%%~nxf"=="dxgi.cpp" cl /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE "%%f" user32.lib gdi32.lib comdlg32.lib shell32.lib advapi32.lib /Fe:release\Launcher.exe
