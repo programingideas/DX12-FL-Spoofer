@@ -26,19 +26,20 @@ typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, v
 typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+typedef HRESULT(WINAPI* PFN_GetDesc1)(IDXGISwapChain1*, DXGI_SWAP_CHAIN_DESC1*);
 
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
-PFN_D3D12CreateDevice orig_SlD3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
-PFN_QueryInterface orig_SwapChainQueryInterface = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
+PFN_GetDesc1 orig_GetDesc1 = nullptr;
 
 bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
-bool g_SwapChainQIHooked = false;
+bool g_SwapChainHooked = false;
+DXGI_FORMAT g_OrigSwapChainFormat = DXGI_FORMAT_UNKNOWN;
 std::wstring g_SpooferDir;
 
 void Log(const std::string& msg) {
@@ -51,19 +52,6 @@ void Log(const std::string& msg) {
 std::string HexHr(HRESULT hr) {
     std::ostringstream oss;
     oss << "0x" << std::hex << static_cast<unsigned int>(hr);
-    return oss.str();
-}
-
-std::string GuidToStr(REFIID riid) {
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0')
-        << "{" << std::setw(8) << riid.Data1 << "-"
-        << std::setw(4) << riid.Data2 << "-"
-        << std::setw(4) << riid.Data3 << "-"
-        << std::setw(2) << (int)riid.Data4[0] << std::setw(2) << (int)riid.Data4[1] << "-"
-        << std::setw(2) << (int)riid.Data4[2] << std::setw(2) << (int)riid.Data4[3]
-        << std::setw(2) << (int)riid.Data4[4] << std::setw(2) << (int)riid.Data4[5]
-        << std::setw(2) << (int)riid.Data4[6] << std::setw(2) << (int)riid.Data4[7] << "}";
     return oss.str();
 }
 
@@ -84,18 +72,27 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     std::string modStr(modName);
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
-    ULONG_PTR faultAddr = (pEx->ExceptionRecord->NumberParameters >= 2) ? pEx->ExceptionRecord->ExceptionInformation[1] : 0;
     PCONTEXT ctx = pEx->ContextRecord;
+    const BYTE* ip = reinterpret_cast<const BYTE*>(addr);
+    // Recover from empty hash-bucket dereference (mov rcx, [rcx]; cmp [rcx+10h], rax; je +0Ch; mov rcx, [rcx]; jne -0Dh)
+    if (code == 0xC0000005 && ctx->Rcx == 0 && ip[0] == 0x48 && ip[1] == 0x8B && ip[2] == 0x09 && ip[3] == 0x48 && ip[4] == 0x39) {
+        static int s_recovered = 0;
+        if (s_recovered < 5) {
+            s_recovered++;
+            Log("[RECOVER] Recovered empty hash-bucket lookup (RCX=0) at offset + 0x" + HexHr(static_cast<HRESULT>(offset)));
+        }
+        ctx->Rip += 14; // Jump cleanly past the bucket loop to the not_found return!
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    ULONG_PTR faultAddr = (pEx->ExceptionRecord->NumberParameters >= 2) ? pEx->ExceptionRecord->ExceptionInformation[1] : 0;
     std::ostringstream oss;
     oss << "[EXCEPTION] Code=0x" << std::hex << code << " at " << modStr << " + 0x" << offset
-        << " | FaultAddr=0x" << faultAddr << " | RCX=0x" << ctx->Rcx << " | Bytes=";
-    const BYTE* codePtr = reinterpret_cast<const BYTE*>(addr);
-    for (int i = -16; i < 16; ++i) {
-        oss << std::setw(2) << std::setfill('0') << static_cast<int>(*(codePtr + i)) << " ";
-    }
+        << " | FaultAddr=0x" << faultAddr << " | RCX=0x" << ctx->Rcx;
     Log(oss.str());
     return EXCEPTION_CONTINUE_SEARCH;
 }
+
 
 bool IsTargetDeviceGuid(REFIID riid) {
     return (InlineIsEqualGUID(riid, kIID_ID3D12Device1) || InlineIsEqualGUID(riid, kIID_ID3D12Device2) ||
@@ -125,16 +122,10 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
     return hr;
 }
 
-HRESULT WINAPI hooked_SwapChainQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
-    HRESULT hr = orig_SwapChainQueryInterface(pThis, riid, ppv);
-    if (FAILED(hr) && ppv) {
-        Log("[SC-QI-FAIL] SwapChain QI failed for GUID: " + GuidToStr(riid));
-        if (riid == __uuidof(IDXGISwapChain1) || riid == __uuidof(IDXGISwapChain2) ||
-            riid == __uuidof(IDXGISwapChain3) || riid == __uuidof(IDXGISwapChain4)) {
-            pThis->AddRef();
-            *ppv = pThis;
-            return S_OK;
-        }
+HRESULT WINAPI hooked_GetDesc1(IDXGISwapChain1* pThis, DXGI_SWAP_CHAIN_DESC1* pDesc) {
+    HRESULT hr = orig_GetDesc1(pThis, pDesc);
+    if (SUCCEEDED(hr) && pDesc && g_OrigSwapChainFormat != DXGI_FORMAT_UNKNOWN) {
+        pDesc->Format = g_OrigSwapChainFormat;
     }
     return hr;
 }
@@ -149,18 +140,17 @@ DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
     if (pDesc) {
+        g_OrigSwapChainFormat = pDesc->Format;
         DXGI_SWAP_CHAIN_DESC1 safeDesc = *pDesc;
         safeDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         safeDesc.Format = ClampSwapChainFormat(safeDesc.Format);
         HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-        std::ostringstream oss;
-        oss << "[DXGI] CreateSwapChainForHwnd -> " << HexHr(hr) << " ppSwapChain=" << (ppSwapChain ? *ppSwapChain : nullptr);
-        Log(oss.str());
-        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainQIHooked) {
-            g_SwapChainQIHooked = true;
+        Log("[DXGI] CreateSwapChainForHwnd(origFmt=" + std::to_string(g_OrigSwapChainFormat) + ", safeFmt=" + std::to_string(safeDesc.Format) + ") -> " + HexHr(hr));
+        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainHooked) {
+            g_SwapChainHooked = true;
             void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
-            if (MH_CreateHook(*(scVt + 0), &hooked_SwapChainQueryInterface, reinterpret_cast<void**>(&orig_SwapChainQueryInterface)) == MH_OK) {
-                MH_EnableHook(*(scVt + 0));
+            if (MH_CreateHook(*(scVt + 18), &hooked_GetDesc1, reinterpret_cast<void**>(&orig_GetDesc1)) == MH_OK) {
+                MH_EnableHook(*(scVt + 18));
             }
         }
         return hr;
@@ -185,6 +175,7 @@ void InstallRealSystemDxgiHooks() {
         pFac2->Release();
     }
 }
+
 
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
@@ -257,7 +248,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed SwapChain QI Shield + CodeByte X-Ray");
+        Log("[HOOK] Installed SwapChain GetDesc1 Consistency + Empty-Bucket VEH Guard");
     }
     return hr;
 }
@@ -285,7 +276,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.0 (SwapChain QI Shield + Instruction Byte X-Ray) Attached ===");
+        Log("=== SpooferDLL v3.1 (GetDesc1 Consistency + Empty-Bucket VEH Guard) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
@@ -300,4 +291,5 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
+
 
