@@ -69,15 +69,20 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
-    // Skip the 14-byte empty hash-bucket linked-list loop at re9.exe + 0x16792b02 when RCX == 0!
-    if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
-        static int s_rec = 0;
-        if (s_rec < 5) {
-            s_rec++;
-            Log("[RAGE-FIX] Bypassed empty hash bucket (RCX=0) at re9.exe + 0x16792b02 -> Rip += 14!");
+    if (code == 0xC0000005 && ctx->Rcx == 0 && (offset == 0x16792b02 || offset == 0x16792b10)) {
+        const BYTE* codePtr = reinterpret_cast<const BYTE*>(addr);
+        std::ostringstream bss;
+        bss << "[BYTES @" << std::hex << offset << "] ";
+        for (int i = 0; i < 32; ++i) {
+            int val = codePtr[i];
+            if (val < 16) bss << "0";
+            bss << std::hex << val << " ";
         }
-        ctx->Rip += 14;
-        return EXCEPTION_CONTINUE_EXECUTION;
+        Log(bss.str());
+        if (offset == 0x16792b02) {
+            ctx->Rip += 14;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
 
     ULONG_PTR faultAddr = (pEx->ExceptionRecord->NumberParameters >= 2) ? pEx->ExceptionRecord->ExceptionInformation[1] : 0;
@@ -225,7 +230,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v3.5 Live Rip += 14 Empty-Bucket Execution Guard");
+        Log("[HOOK] Installed v3.6 Byte Dump at 0x16792b10");
     }
     return hr;
 }
@@ -253,7 +258,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.5 (Live 0x16792b02 Empty-Bucket Execution Guard) Attached ===");
+        Log("=== SpooferDLL v3.6 (Byte Dump at 0x16792b10) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
