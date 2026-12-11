@@ -13,11 +13,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download MinHook
-        shell: cmd
-        run: |
-          set "REPO=TsudaKageyu/minhook.git"
-          git clone --depth 1 https://github.com% minhook
+      - name: Checkout MinHook
+        uses: actions/checkout@v4
+        with:
+          repository: TsudaKageyu/minhook
+          path: minhook
 
       - name: Setup MSVC Developer Command Prompt
         uses: ilammy/msvc-dev-cmd@v1
