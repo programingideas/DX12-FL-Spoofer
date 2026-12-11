@@ -26,8 +26,8 @@ typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 
-PFN_D3D12CreateDevice orig_SlD3D12CreateDevice = nullptr;
 PFN_D3D12CreateDevice orig_D3D12CreateDevice = nullptr;
+PFN_D3D12CreateDevice orig_SlD3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
@@ -76,7 +76,6 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     Log(oss.str());
     return EXCEPTION_CONTINUE_SEARCH;
 }
-
 bool SameGuid(const GUID& a, const GUID& b) {
     return a.Data1 == b.Data1 && a.Data2 == b.Data2 && a.Data3 == b.Data3 &&
            a.Data4[0] == b.Data4[0] && a.Data4[1] == b.Data4[1] &&
@@ -113,22 +112,13 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
     return hr;
 }
 
-DXGI_FORMAT ClampSwapChainFormat(DXGI_FORMAT fmt) {
-    if (fmt == DXGI_FORMAT_R10G10B10A2_UNORM || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-    }
-    return fmt;
-}
-
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
     if (pDesc) {
-        DXGI_FORMAT origFmt = pDesc->Format;
         DXGI_SWAP_CHAIN_DESC1 safeDesc = *pDesc;
         safeDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-        safeDesc.Format = ClampSwapChainFormat(safeDesc.Format);
         HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-        Log("[DXGI] CreateSwapChainForHwnd(origFmt=" + std::to_string(origFmt) + ", safeFmt=" + std::to_string(safeDesc.Format) + ") -> " + HexHr(hr));
+        Log("[DXGI] CreateSwapChainForHwnd(Fmt=" + std::to_string(safeDesc.Format) + ") -> " + HexHr(hr));
         return hr;
     }
     return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
@@ -151,7 +141,6 @@ void InstallRealSystemDxgiHooks() {
         pFac2->Release();
     }
 }
-
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
@@ -223,7 +212,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v3.3 Clean Build + origFmt Logger");
+        Log("[HOOK] Installed v3.4 Preserved-Fmt24 + QI Shield");
     }
     return hr;
 }
@@ -251,7 +240,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.3 (Clean Build + origFmt Logger) Attached ===");
+        Log("=== SpooferDLL v3.4 (Preserved Fmt=24 + QI Shield) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
@@ -266,4 +255,3 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
-
