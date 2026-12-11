@@ -4,7 +4,6 @@
 #include <fstream>
 #include <string>
 #include <sstream>
-#include <iomanip>
 #include "MinHook.h"
 
 #pragma comment(lib, "d3d12.lib")
@@ -86,13 +85,20 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     Log(oss.str());
     return EXCEPTION_CONTINUE_SEARCH;
 }
+bool SameGuid(const GUID& a, const GUID& b) {
+    return a.Data1 == b.Data1 && a.Data2 == b.Data2 && a.Data3 == b.Data3 &&
+           a.Data4[0] == b.Data4[0] && a.Data4[1] == b.Data4[1] &&
+           a.Data4[2] == b.Data4[2] && a.Data4[3] == b.Data4[3] &&
+           a.Data4[4] == b.Data4[4] && a.Data4[5] == b.Data4[5] &&
+           a.Data4[6] == b.Data4[6] && a.Data4[7] == b.Data4[7];
+}
 
-bool IsTargetDeviceGuid(REFIID riid) {
-    return (InlineIsEqualGUID(riid, kIID_ID3D12Device1) || InlineIsEqualGUID(riid, kIID_ID3D12Device2) ||
-            InlineIsEqualGUID(riid, kIID_ID3D12Device3) || InlineIsEqualGUID(riid, kIID_ID3D12Device4) ||
-            InlineIsEqualGUID(riid, kIID_ID3D12Device5) || InlineIsEqualGUID(riid, kIID_ID3D12Device6) ||
-            InlineIsEqualGUID(riid, kIID_ID3D12Device7) || InlineIsEqualGUID(riid, kIID_ID3D12Device8) ||
-            InlineIsEqualGUID(riid, kIID_ID3D12Device9) || InlineIsEqualGUID(riid, kIID_ID3D12Device10));
+bool IsTargetDeviceGuid(const GUID& riid) {
+    return (SameGuid(riid, kIID_ID3D12Device1) || SameGuid(riid, kIID_ID3D12Device2) ||
+            SameGuid(riid, kIID_ID3D12Device3) || SameGuid(riid, kIID_ID3D12Device4) ||
+            SameGuid(riid, kIID_ID3D12Device5) || SameGuid(riid, kIID_ID3D12Device6) ||
+            SameGuid(riid, kIID_ID3D12Device7) || SameGuid(riid, kIID_ID3D12Device8) ||
+            SameGuid(riid, kIID_ID3D12Device9) || SameGuid(riid, kIID_ID3D12Device10));
 }
 
 HRESULT WINAPI hooked_DeviceQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
@@ -153,7 +159,6 @@ void InstallRealSystemDxgiHooks() {
         pFac2->Release();
     }
 }
-
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
     if (!pFeatureSupportData) return hr;
@@ -225,7 +230,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v3.2 0x16792b02 Empty-Bucket Recovery");
+        Log("[HOOK] Installed v3.2.1 Self-Contained Empty-Bucket Recovery");
     }
     return hr;
 }
@@ -253,7 +258,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.2 (0x16792b02 Empty-Bucket Recovery) Attached ===");
+        Log("=== SpooferDLL v3.2.1 (Self-Contained 0x16792b02 Recovery) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
@@ -268,4 +273,3 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
-
