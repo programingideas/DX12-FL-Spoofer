@@ -5,6 +5,7 @@
 #include <string>
 #include <sstream>
 #include <iomanip>
+#include <cstring>
 #include "MinHook.h"
 
 #pragma comment(lib, "d3d12.lib")
@@ -74,14 +75,13 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
 
     PCONTEXT ctx = pEx->ContextRecord;
     const BYTE* ip = reinterpret_cast<const BYTE*>(addr);
-    // Recover from empty hash-bucket dereference (mov rcx, [rcx]; cmp [rcx+10h], rax; je +0Ch; mov rcx, [rcx]; jne -0Dh)
     if (code == 0xC0000005 && ctx->Rcx == 0 && ip[0] == 0x48 && ip[1] == 0x8B && ip[2] == 0x09 && ip[3] == 0x48 && ip[4] == 0x39) {
         static int s_recovered = 0;
         if (s_recovered < 5) {
             s_recovered++;
             Log("[RECOVER] Recovered empty hash-bucket lookup (RCX=0) at offset + 0x" + HexHr(static_cast<HRESULT>(offset)));
         }
-        ctx->Rip += 14; // Jump cleanly past the bucket loop to the not_found return!
+        ctx->Rip += 14;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
@@ -93,13 +93,16 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+bool SameGuid(REFIID a, const GUID& b) {
+    return std::memcmp(&a, &b, sizeof(GUID)) == 0;
+}
 
 bool IsTargetDeviceGuid(REFIID riid) {
-    return (InlineIsEqualGUID(riid, kIID_ID3D12Device1) || InlineIsEqualGUID(riid, kIID_ID3D12Device2) ||
-            InlineIsEqualGUID(riid, kIID_ID3D12Device3) || InlineIsEqualGUID(riid, kIID_ID3D12Device4) ||
-            InlineIsEqualGUID(riid, kIID_ID3D12Device5) || InlineIsEqualGUID(riid, kIID_ID3D12Device6) ||
-            InlineIsEqualGUID(riid, kIID_ID3D12Device7) || InlineIsEqualGUID(riid, kIID_ID3D12Device8) ||
-            InlineIsEqualGUID(riid, kIID_ID3D12Device9) || InlineIsEqualGUID(riid, kIID_ID3D12Device10));
+    return (SameGuid(riid, kIID_ID3D12Device1) || SameGuid(riid, kIID_ID3D12Device2) ||
+            SameGuid(riid, kIID_ID3D12Device3) || SameGuid(riid, kIID_ID3D12Device4) ||
+            SameGuid(riid, kIID_ID3D12Device5) || SameGuid(riid, kIID_ID3D12Device6) ||
+            SameGuid(riid, kIID_ID3D12Device7) || SameGuid(riid, kIID_ID3D12Device8) ||
+            SameGuid(riid, kIID_ID3D12Device9) || SameGuid(riid, kIID_ID3D12Device10));
 }
 
 HRESULT WINAPI hooked_DeviceQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
@@ -175,7 +178,6 @@ void InstallRealSystemDxgiHooks() {
         pFac2->Release();
     }
 }
-
 
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
@@ -276,14 +278,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v3.1 (GetDesc1 Consistency + Empty-Bucket VEH Guard) Attached ===");
+        Log("=== SpooferDLL v3.1.1 (Clean std::memcmp + Empty-Bucket VEH Guard) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
             }
-            MH_CreateHookApi(L"sl.interposer.dll", "D3D12CreateDevice", &hooked_SlD3D12CreateDevice, reinterpret_cast<void**>(&orig_SlD3D12CreateDevice));
+            MH_CreateHookApi(L"sl.interposer.dll", "D3D12CreateDevice", &hooked_SlD3D12CreateDevice, reinterpret_cast<void**>(&orig_SlD12CreateDevice));
             MH_EnableHook(MH_ALL_HOOKS);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
@@ -291,5 +293,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
-
 
