@@ -51,39 +51,6 @@ std::string HexHr(HRESULT hr) {
     return oss.str();
 }
 
-std::string FeatureToString(D3D12_FEATURE f) {
-    switch (f) {
-        case D3D12_FEATURE_D3D12_OPTIONS:              return "D3D12_OPTIONS (0)";
-        case D3D12_FEATURE_ARCHITECTURE:               return "ARCHITECTURE (1)";
-        case D3D12_FEATURE_FEATURE_LEVELS:             return "FEATURE_LEVELS (2)";
-        case D3D12_FEATURE_FORMAT_SUPPORT:             return "FORMAT_SUPPORT (3)";
-        case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: return "MULTISAMPLE_QUALITY_LEVELS (4)";
-        case D3D12_FEATURE_FORMAT_INFO:                return "FORMAT_INFO (5)";
-        case D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT:return "GPU_VA_SUPPORT (6)";
-        case D3D12_FEATURE_SHADER_MODEL:               return "SHADER_MODEL (7)";
-        case D3D12_FEATURE_D3D12_OPTIONS1:             return "D3D12_OPTIONS1 (8)";
-        case D3D12_FEATURE_D3D12_OPTIONS2:             return "D3D12_OPTIONS2 (10)";
-        case D3D12_FEATURE_SHADER_CACHE:               return "SHADER_CACHE (11)";
-        case D3D12_FEATURE_D3D12_OPTIONS3:             return "D3D12_OPTIONS3 (13)";
-        case D3D12_FEATURE_D3D12_OPTIONS4:             return "D3D12_OPTIONS4 (15)";
-        case D3D12_FEATURE_SERIALIZATION:              return "SERIALIZATION (16)";
-        case D3D12_FEATURE_CROSS_NODE:                 return "CROSS_NODE (17)";
-        case D3D12_FEATURE_D3D12_OPTIONS5:             return "D3D12_OPTIONS5 (18)";
-        case D3D12_FEATURE_D3D12_OPTIONS6:             return "D3D12_OPTIONS6 (20)";
-        case D3D12_FEATURE_D3D12_OPTIONS7:             return "D3D12_OPTIONS7 (22)";
-        case D3D12_FEATURE_D3D12_OPTIONS8:             return "D3D12_OPTIONS8 (24)";
-        case D3D12_FEATURE_D3D12_OPTIONS9:             return "D3D12_OPTIONS9 (25)";
-        case D3D12_FEATURE_D3D12_OPTIONS10:            return "D3D12_OPTIONS10 (26)";
-        case D3D12_FEATURE_D3D12_OPTIONS11:            return "D3D12_OPTIONS11 (27)";
-        case D3D12_FEATURE_D3D12_OPTIONS12:            return "D3D12_OPTIONS12 (28)";
-        default: {
-            std::ostringstream oss;
-            oss << "FEATURE_ID_" << static_cast<int>(f);
-            return oss.str();
-        }
-    }
-}
-
 LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     DWORD code = pEx->ExceptionRecord->ExceptionCode;
     if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
@@ -184,83 +151,47 @@ void InstallRealSystemDxgiHooks() {
 
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pFeatureSupportData, UINT FeatureSupportDataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pFeatureSupportData, FeatureSupportDataSize);
-    if (!pFeatureSupportData) {
-        Log("[CAP] " + FeatureToString(Feature) + " (null data) -> " + HexHr(hr));
-        return hr;
-    }
+    if (!pFeatureSupportData) return hr;
 
-    if (Feature == D3D12_FEATURE_D3D12_OPTIONS) {
+    if (Feature == D3D12_FEATURE_D3D12_OPTIONS && SUCCEEDED(hr)) {
         auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pFeatureSupportData);
-        pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
-        hr = S_OK;
-        Log("[CAP] D3D12_OPTIONS -> ResourceBindingTier=TIER_2, hr=" + HexHr(hr));
+        if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
     }
-    else if (Feature == D3D12_FEATURE_FEATURE_LEVELS) {
+    else if (Feature == D3D12_FEATURE_FEATURE_LEVELS && SUCCEEDED(hr)) {
         auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pFeatureSupportData);
-        pLevels->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_0;
-        hr = S_OK;
-        Log("[CAP] FEATURE_LEVELS -> MaxSupportedFeatureLevel=12_0, hr=" + HexHr(hr));
+        if (pLevels->MaxSupportedFeatureLevel < D3D_FEATURE_LEVEL_12_1) pLevels->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_1;
     }
     else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
         auto* pSM = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pFeatureSupportData);
         D3D_SHADER_MODEL targetSM = static_cast<D3D_SHADER_MODEL>(0x66);
-        if (FAILED(hr) || pSM->HighestShaderModel < targetSM) {
-            pSM->HighestShaderModel = targetSM;
-            hr = S_OK;
-        }
-        Log("[CAP] SHADER_MODEL -> SM_6_6 (0x66), hr=" + HexHr(hr));
+        if (FAILED(hr) || pSM->HighestShaderModel < targetSM) { pSM->HighestShaderModel = targetSM; hr = S_OK; }
     }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1) {
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1 && SUCCEEDED(hr)) {
         auto* pOpts1 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pFeatureSupportData);
         pOpts1->WaveOps = TRUE;
         if (pOpts1->WaveLaneCountMin < 32) pOpts1->WaveLaneCountMin = 32;
         if (pOpts1->WaveLaneCountMax < 32) pOpts1->WaveLaneCountMax = 32;
-        hr = S_OK;
-        Log("[CAP] D3D12_OPTIONS1 -> WaveOps=TRUE, Lanes=" + std::to_string(pOpts1->WaveLaneCountMin) + "-" + std::to_string(pOpts1->WaveLaneCountMax) + ", hr=" + HexHr(hr));
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS3 && SUCCEEDED(hr)) {
         auto* pOpts3 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(pFeatureSupportData);
         pOpts3->CastingFullyTypedFormatSupported = TRUE;
-        Log("[CAP] D3D12_OPTIONS3 -> CastingFullyTypedFormatSupported=TRUE, hr=" + HexHr(hr));
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS4 && SUCCEEDED(hr)) {
         auto* pOpts4 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4*>(pFeatureSupportData);
         pOpts4->MSAA64KBAlignedTextureSupported = TRUE;
-        if (pOpts4->SharedResourceCompatibilityTier < D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1) {
-            pOpts4->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1;
-        }
-        Log("[CAP] D3D12_OPTIONS4 -> SharedTier=" + std::to_string(pOpts4->SharedResourceCompatibilityTier) + ", hr=" + HexHr(hr));
-    }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS5 && SUCCEEDED(hr)) {
-        auto* pOpts5 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS5*>(pFeatureSupportData);
-        Log("[CAP] D3D12_OPTIONS5 -> RaytracingTier=" + std::to_string(pOpts5->RaytracingTier) + ", hr=" + HexHr(hr));
-    }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS7 && SUCCEEDED(hr)) {
-        auto* pOpts7 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7*>(pFeatureSupportData);
-        Log("[CAP] D3D12_OPTIONS7 -> MeshShaderTier=" + std::to_string(pOpts7->MeshShaderTier) + ", hr=" + HexHr(hr));
-    }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS9 && SUCCEEDED(hr)) {
-        auto* pOpts9 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9*>(pFeatureSupportData);
-        Log("[CAP] D3D12_OPTIONS9 -> AtomicInt64OnDescriptorHeap=" + std::to_string(pOpts9->AtomicInt64OnDescriptorHeapSupported) + ", hr=" + HexHr(hr));
-    }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS11 && SUCCEEDED(hr)) {
-        auto* pOpts11 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS11*>(pFeatureSupportData);
-        Log("[CAP] D3D12_OPTIONS11 -> AtomicInt64OnTypedResource=" + std::to_string(pOpts11->AtomicInt64OnTypedResourceSupported) + ", hr=" + HexHr(hr));
+        if (pOpts4->SharedResourceCompatibilityTier < D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1) pOpts4->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1;
     }
     else if (Feature == D3D12_FEATURE_ROOT_SIGNATURE && SUCCEEDED(hr)) {
         auto* pRS = static_cast<D3D12_FEATURE_DATA_ROOT_SIGNATURE*>(pFeatureSupportData);
-        if (pRS->HighestVersion < D3D_ROOT_SIGNATURE_VERSION_1_1) {
-            pRS->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
-        }
-        Log("[CAP] ROOT_SIGNATURE -> Version=" + std::to_string(pRS->HighestVersion) + ", hr=" + HexHr(hr));
+        if (pRS->HighestVersion < D3D_ROOT_SIGNATURE_VERSION_1_1) pRS->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS12) {
-        Log("[CAP] D3D12_OPTIONS12 (unforced) -> hr=" + HexHr(hr));
+        auto* pOpts12 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS12*>(pFeatureSupportData);
+        if (FAILED(hr) || !pOpts12->RelaxedFormatCastingSupported) {
+            pOpts12->RelaxedFormatCastingSupported = TRUE;
+            hr = S_OK;
+        }
     }
-    else {
-        Log("[CAP] " + FeatureToString(Feature) + " -> hr=" + HexHr(hr));
-    }
-
     return hr;
 }
 
@@ -289,7 +220,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v4.1 (12_0 / SM6.6 / BindingTier2 / WaveOps) + Detailed Cap Logger");
+        Log("[HOOK] Installed v3.9 Full SM6.6 + +29 'ret' Recovery");
     }
     return hr;
 }
@@ -317,7 +248,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
 
-        Log("=== SpooferDLL v4.1 (12_0 / SM6.6 / BindingTier2) Attached ===");
+        Log("=== SpooferDLL v3.9 (Full SM6.6 + +29 'ret' Recovery) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
@@ -332,3 +263,4 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
+
