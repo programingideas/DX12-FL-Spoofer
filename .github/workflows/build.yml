@@ -1,8 +1,8 @@
-name: Build DX12 Spoofer Suite
+name: Build DX12-FL-Spoofer
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -10,30 +10,29 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Repo
         uses: actions/checkout@v4
 
-      - name: Checkout MinHook
+      - name: Fetch MinHook Dependency
         uses: actions/checkout@v4
         with:
           repository: TsudaKageyu/minhook
-          path: minhook
+          path: deps/minhook
 
-      - name: Setup MSVC Developer Command Prompt
+      - name: Setup MSVC Compiler
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
-      - name: Build All Binaries
+      - name: Compile Launcher.exe and SpooferDLL.dll
         shell: cmd
         run: |
-          if not exist release mkdir release
-          if not exist release\vkd3d mkdir release\vkd3d
-          for /r Launcher %%f in (*.cpp) do @if /i not "%%~nxf"=="dllmain.cpp" if /i not "%%~nxf"=="dxgi.cpp" cl /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE "%%f" user32.lib gdi32.lib comdlg32.lib shell32.lib advapi32.lib /Fe:release\Launcher.exe
-          cl /O2 /LD /EHsc /std:c++17 /I"minhook\include" Launcher\SpooferDLL\dllmain.cpp minhook\src\*.c minhook\src\hde\*.c user32.lib /Fe:release\SpooferDLL.dll > release\cl_spoofer.log 2>&1
-          type release\cl_spoofer.log
-          cl /O2 /LD /EHsc /std:c++17 Launcher\VkDxgi\dxgi.cpp Launcher\VkDxgi\dxgi.def user32.lib gdi32.lib d3d11.lib /Fe:release\vkd3d\dxgi.dll
+          mkdir build\vkd3d
+          cl /O2 /EHsc /std:c++17 Launcher\main.cpp /Fe:build\Launcher.exe
+          cl /O2 /EHsc /std:c++17 /LD /I deps\minhook\include Launcher\SpooferDLL\dllmain.cpp deps\minhook\src\*.c deps\minhook\src\hde\*.c /Fe:build\SpooferDLL.dll user32.lib
 
-      - name: Upload Release Artifact
+      - name: Upload Compiled Release Zip
         uses: actions/upload-artifact@v4
         with:
-          name: DX12-Spoofer-Suite
-          path: release/
+          name: DX12-FL-Spoofer-v0.1-Win64
+          path: build/
