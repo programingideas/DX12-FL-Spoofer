@@ -179,7 +179,6 @@ HRESULT WINAPI hooked_CreateGraphicsPipelineState(ID3D12Device* pThis, const D3D
     HRESULT hr = orig_CreateGraphicsPipelineState(pThis, pDesc, riid, ppPSO);
     if (FAILED(hr) && pDesc) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
-        fallbackDesc.DepthStencilState.DepthBoundsTestEnable = FALSE;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateGraphicsPipelineState(pThis, &fallbackDesc, riid, ppPSO);
         if (SUCCEEDED(hr)) {
