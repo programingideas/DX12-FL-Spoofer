@@ -1,14 +1,5 @@
-HMODULE WINAPI hooked_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
-    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) {
-        return g_Vkd3dModule;
-    }
-    return orig_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
-}
-
 HMODULE WINAPI hooked_LoadLibraryW(LPCWSTR lpLibFileName) {
-    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) {
-        return g_Vkd3dModule;
-    }
+    if (g_UseVkd3d && g_Vkd3dModule && IsD3D12Dll(lpLibFileName)) return g_Vkd3dModule;
     return orig_LoadLibraryW(lpLibFileName);
 }
 
@@ -36,9 +27,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         DWORD spoofLen = GetEnvironmentVariableW(L"SPOOFER_SPOOF_12_0", &spoofBuf[0], 16);
         if (spoofLen > 0) {
             spoofBuf.resize(spoofLen);
-            if (spoofBuf == L"1") {
-                g_Spoof12_0 = true;
-            }
+            if (spoofBuf == L"1") g_Spoof12_0 = true;
         }
 
         Log("=== SpooferDLL v0.3 (FL 11_0 Translation + Null-PSO Guard) Attached ===");
