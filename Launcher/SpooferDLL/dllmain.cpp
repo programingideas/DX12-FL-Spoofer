@@ -33,6 +33,10 @@ typedef HRESULT(WINAPI* PFN_CreateCommandAllocator)(ID3D12Device*, D3D12_COMMAND
 typedef HRESULT(WINAPI* PFN_CreateCommandList)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateGraphicsPipelineState)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateComputePipelineState)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateDescriptorHeap)(ID3D12Device*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateRootSignature)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateCommittedResource)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateHeap)(ID3D12Device*, const D3D12_HEAP_DESC*, REFIID, void**);
 
 typedef void(WINAPI* PFN_SetPipelineState)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
 typedef void(WINAPI* PFN_DrawInstanced)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, UINT);
@@ -50,6 +54,10 @@ PFN_CreateCommandAllocator orig_CreateCommandAllocator = nullptr;
 PFN_CreateCommandList orig_CreateCommandList = nullptr;
 PFN_CreateGraphicsPipelineState orig_CreateGraphicsPipelineState = nullptr;
 PFN_CreateComputePipelineState orig_CreateComputePipelineState = nullptr;
+PFN_CreateDescriptorHeap orig_CreateDescriptorHeap = nullptr;
+PFN_CreateRootSignature orig_CreateRootSignature = nullptr;
+PFN_CreateCommittedResource orig_CreateCommittedResource = nullptr;
+PFN_CreateHeap orig_CreateHeap = nullptr;
 
 PFN_SetPipelineState orig_SetPipelineState = nullptr;
 PFN_DrawInstanced orig_DrawInstanced = nullptr;
@@ -226,6 +234,47 @@ void InstallCommandListHooks(ID3D12GraphicsCommandList* pCmdList) {
     Log("[HOOK] Installed ID3D12GraphicsCommandList VTable guards");
 }
 
+HRESULT WINAPI hooked_CreateDescriptorHeap(ID3D12Device* pThis, const D3D12_DESCRIPTOR_HEAP_DESC* pDesc, REFIID riid, void** ppvHeap) {
+    HRESULT hr = orig_CreateDescriptorHeap(pThis, pDesc, riid, ppvHeap);
+    if (FAILED(hr) && pDesc) {
+        Log("[ERR] CreateDescriptorHeap failed! Type=" + std::to_string(pDesc->Type) +
+            " Num=" + std::to_string(pDesc->NumDescriptors) + " Flags=" + std::to_string(pDesc->Flags) +
+            " hr=" + HexHr(hr));
+        D3D12_DESCRIPTOR_HEAP_DESC safeDesc = *pDesc;
+        if (safeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER && safeDesc.NumDescriptors > 2048) safeDesc.NumDescriptors = 2048;
+        else if (safeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && safeDesc.NumDescriptors > 65536) safeDesc.NumDescriptors = 65536;
+        hr = orig_CreateDescriptorHeap(pThis, &safeDesc, riid, ppvHeap);
+        Log("[RETRY] CreateDescriptorHeap clamped Num=" + std::to_string(safeDesc.NumDescriptors) + " -> " + HexHr(hr));
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_CreateRootSignature(ID3D12Device* pThis, UINT nodeMask, const void* pBlob, SIZE_T blobLen, REFIID riid, void** ppRootSig) {
+    HRESULT hr = orig_CreateRootSignature(pThis, nodeMask, pBlob, blobLen, riid, ppRootSig);
+    if (FAILED(hr)) {
+        Log("[ERR] CreateRootSignature failed! blobLen=" + std::to_string(blobLen) + " hr=" + HexHr(hr));
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_CreateCommittedResource(ID3D12Device* pThis, const D3D12_HEAP_PROPERTIES* pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
+    const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE* pClear, REFIID riid, void** ppRes) {
+    HRESULT hr = orig_CreateCommittedResource(pThis, pHeapProps, HeapFlags, pDesc, InitialState, pClear, riid, ppRes);
+    if (FAILED(hr) && pDesc) {
+        Log("[ERR] CreateCommittedResource failed! Dim=" + std::to_string(pDesc->Dimension) +
+            " Fmt=" + std::to_string(pDesc->Format) + " Flags=" + HexHr(pDesc->Flags) +
+            " HeapType=" + std::to_string(pHeapProps ? pHeapProps->Type : -1) + " hr=" + HexHr(hr));
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_CreateHeap(ID3D12Device* pThis, const D3D12_HEAP_DESC* pDesc, REFIID riid, void** ppHeap) {
+    HRESULT hr = orig_CreateHeap(pThis, pDesc, riid, ppHeap);
+    if (FAILED(hr) && pDesc) {
+        Log("[ERR] CreateHeap failed! Size=" + std::to_string(pDesc->SizeInBytes) + " Flags=" + HexHr(pDesc->Flags) + " hr=" + HexHr(hr));
+    }
+    return hr;
+}
 HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Feature, void* pData, UINT DataSize) {
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pData, DataSize);
     if (!pData) return hr;
@@ -274,6 +323,7 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     }
     return hr;
 }
+
 HRESULT WINAPI hooked_CreateCommandQueue(ID3D12Device* pThis, const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppQueue) {
     if (pDesc && pDesc->Type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
         D3D12_COMMAND_QUEUE_DESC patchedDesc = *pDesc;
@@ -304,7 +354,7 @@ HRESULT WINAPI hooked_CreateGraphicsPipelineState(ID3D12Device* pThis, const D3D
         D3D12_GRAPHICS_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateGraphicsPipelineState(pThis, &fallbackDesc, riid, ppPSO);
-        if (FAILED(hr)) Log("[WARN] Graphics PSO failed on FL 11_0 (" + HexHr(hr) + ")");
+        if (FAILED(hr)) Log("[ERR] Graphics PSO failed (" + HexHr(hr) + ")");
     }
     return hr;
 }
@@ -315,7 +365,7 @@ HRESULT WINAPI hooked_CreateComputePipelineState(ID3D12Device* pThis, const D3D1
         D3D12_COMPUTE_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateComputePipelineState(pThis, &fallbackDesc, riid, ppPSO);
-        if (FAILED(hr)) Log("[WARN] Compute PSO failed on FL 11_0 (" + HexHr(hr) + ")");
+        if (FAILED(hr)) Log("[ERR] Compute PSO failed (" + HexHr(hr) + ")");
     }
     return hr;
 }
@@ -342,15 +392,19 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
     if (SUCCEEDED(hr) && ppDevice && *ppDevice && !g_DeviceVTableHooked) {
         g_DeviceVTableHooked = true;
         void** vt = *reinterpret_cast<void***>(*ppDevice);
-        MH_CreateHook(*(vt + 0), &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
-        MH_CreateHook(*(vt + 8), &hooked_CreateCommandQueue, reinterpret_cast<void**>(&orig_CreateCommandQueue));
-        MH_CreateHook(*(vt + 9), &hooked_CreateCommandAllocator, reinterpret_cast<void**>(&orig_CreateCommandAllocator));
+        MH_CreateHook(*(vt + 0),  &hooked_DeviceQueryInterface, reinterpret_cast<void**>(&orig_DeviceQueryInterface));
+        MH_CreateHook(*(vt + 8),  &hooked_CreateCommandQueue, reinterpret_cast<void**>(&orig_CreateCommandQueue));
+        MH_CreateHook(*(vt + 9),  &hooked_CreateCommandAllocator, reinterpret_cast<void**>(&orig_CreateCommandAllocator));
         MH_CreateHook(*(vt + 10), &hooked_CreateGraphicsPipelineState, reinterpret_cast<void**>(&orig_CreateGraphicsPipelineState));
         MH_CreateHook(*(vt + 11), &hooked_CreateComputePipelineState, reinterpret_cast<void**>(&orig_CreateComputePipelineState));
         MH_CreateHook(*(vt + 12), &hooked_CreateCommandList, reinterpret_cast<void**>(&orig_CreateCommandList));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
+        MH_CreateHook(*(vt + 14), &hooked_CreateDescriptorHeap, reinterpret_cast<void**>(&orig_CreateDescriptorHeap));
+        MH_CreateHook(*(vt + 16), &hooked_CreateRootSignature, reinterpret_cast<void**>(&orig_CreateRootSignature));
+        MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
+        MH_CreateHook(*(vt + 28), &hooked_CreateHeap, reinterpret_cast<void**>(&orig_CreateHeap));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v0.6 Unified RE9 + Jedi FL 11_0 Translation Suite");
+        Log("[HOOK] Installed v0.7 0x887A0001 Invalid-Call Tracer & Clamper");
     }
     return hr;
 }
@@ -377,7 +431,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v0.6 (Unified RE9 + Jedi FL 11_0 Translation) Attached ===");
+        Log("=== SpooferDLL v0.7 (0x887A0001 Invalid-Call Tracer) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
