@@ -3,6 +3,7 @@
 #include <dxgi1_6.h>
 #include <fstream>
 #include <string>
+#include <sstream>
 #include <unordered_map>
 #include <mutex>
 #include <cstdint>
@@ -43,7 +44,6 @@ PFN_LoadLibraryExW orig_LoadLibraryExW = nullptr;
 PFN_LoadLibraryW orig_LoadLibraryW = nullptr;
 
 bool g_UseVkd3d = false;
-bool g_Spoof12_0 = false;
 bool g_CommandListHooked = false;
 HMODULE g_Vkd3dModule = nullptr;
 std::wstring g_SpooferDir;
@@ -51,6 +51,7 @@ std::wstring g_SpooferDir;
 std::mutex g_StateMutex;
 std::unordered_map<ID3D12GraphicsCommandList*, bool> g_CmdListHasNullPSO;
 uint64_t g_NullPsoSkips = 0;
+
 void Log(const std::string& msg) {
     std::ofstream logFile(g_SpooferDir + L"\\spoofer.log", std::ios::app);
     if (logFile.is_open()) {
@@ -58,6 +59,11 @@ void Log(const std::string& msg) {
     }
 }
 
+std::string HexHr(HRESULT hr) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << static_cast<unsigned int>(hr);
+    return oss.str();
+}
 void WINAPI hooked_SetPipelineState(ID3D12GraphicsCommandList* pCmdList, ID3D12PipelineState* pPSO) {
     if (!pPSO) {
         {
@@ -123,26 +129,47 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     HRESULT hr = orig_CheckFeatureSupport(pThis, Feature, pData, DataSize);
     if (!pData) return hr;
 
-    if (g_Spoof12_0) {
-        if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_FEATURE_LEVELS) {
-            auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pData);
-            if (pLevels->MaxSupportedFeatureLevel < D3D_FEATURE_LEVEL_12_0) {
-                pLevels->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_0;
-            }
+    if (Feature == D3D12_FEATURE_FEATURE_LEVELS) {
+        auto* pLevels = static_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS*>(pData);
+        if (FAILED(hr) || pLevels->MaxSupportedFeatureLevel < D3D_FEATURE_LEVEL_12_0) {
+            pLevels->MaxSupportedFeatureLevel = D3D_FEATURE_LEVEL_12_0;
+            hr = S_OK;
         }
-        else if (SUCCEEDED(hr) && Feature == D3D12_FEATURE_D3D12_OPTIONS) {
-            auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pData);
-            if (pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) {
-                pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_3;
-            }
+    }
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS) {
+        auto* pOpts = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS*>(pData);
+        if (FAILED(hr) || pOpts->ResourceBindingTier < D3D12_RESOURCE_BINDING_TIER_2) {
+            pOpts->ResourceBindingTier = D3D12_RESOURCE_BINDING_TIER_2;
+            hr = S_OK;
         }
-        else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
-            auto* pSM = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pData);
-            D3D_SHADER_MODEL targetSM = static_cast<D3D_SHADER_MODEL>(0x66);
-            if (FAILED(hr) || pSM->HighestShaderModel < targetSM) {
-                pSM->HighestShaderModel = targetSM;
-                hr = S_OK;
-            }
+    }
+    else if (Feature == D3D12_FEATURE_SHADER_MODEL) {
+        auto* pSM = static_cast<D3D12_FEATURE_DATA_SHADER_MODEL*>(pData);
+        D3D_SHADER_MODEL targetSM = static_cast<D3D_SHADER_MODEL>(0x66);
+        if (FAILED(hr) || pSM->HighestShaderModel < targetSM) {
+            pSM->HighestShaderModel = targetSM;
+            hr = S_OK;
+        }
+    }
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1 && SUCCEEDED(hr)) {
+        auto* pOpts1 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pData);
+        pOpts1->WaveOps = FALSE; // Force RE Engine shared-memory fallback instead of Maxwell-hanging WaveOps!
+    }
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS3 && SUCCEEDED(hr)) {
+        auto* pOpts3 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(pData);
+        pOpts3->CastingFullyTypedFormatSupported = TRUE;
+    }
+    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS4 && SUCCEEDED(hr)) {
+        auto* pOpts4 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4*>(pData);
+        pOpts4->MSAA64KBAlignedTextureSupported = TRUE;
+        if (pOpts4->SharedResourceCompatibilityTier < D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1) {
+            pOpts4->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1;
+        }
+    }
+    else if (Feature == D3D12_FEATURE_ROOT_SIGNATURE && SUCCEEDED(hr)) {
+        auto* pRS = static_cast<D3D12_FEATURE_DATA_ROOT_SIGNATURE*>(pData);
+        if (pRS->HighestVersion < D3D_ROOT_SIGNATURE_VERSION_1_1) {
+            pRS->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
         }
     }
     return hr;
@@ -181,10 +208,8 @@ HRESULT WINAPI hooked_CreateGraphicsPipelineState(ID3D12Device* pThis, const D3D
         D3D12_GRAPHICS_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateGraphicsPipelineState(pThis, &fallbackDesc, riid, ppPSO);
-        if (SUCCEEDED(hr)) {
-            Log("[TRANSLATE] Recovered Graphics PSO by disabling DepthBoundsTest/Flags");
-        } else {
-            Log("[WARN] Graphics PSO failed fallback (HRESULT=" + std::to_string(hr) + ")");
+        if (FAILED(hr)) {
+            Log("[WARN] Graphics PSO failed on FL 11_0 (" + HexHr(hr) + ")");
         }
     }
     return hr;
@@ -197,7 +222,7 @@ HRESULT WINAPI hooked_CreateComputePipelineState(ID3D12Device* pThis, const D3D1
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateComputePipelineState(pThis, &fallbackDesc, riid, ppPSO);
         if (FAILED(hr)) {
-            Log("[WARN] Compute PSO failed on FL 11_0 (HRESULT=" + std::to_string(hr) + ")");
+            Log("[WARN] Compute PSO failed on FL 11_0 (" + HexHr(hr) + ")");
         }
     }
     return hr;
@@ -229,7 +254,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(vtable[12], &hooked_CreateCommandList, reinterpret_cast<void**>(&orig_CreateCommandList));
         MH_CreateHook(vtable[13], &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed ID3D12Device FL 11_0 translation & PSO recovery hooks");
+        Log("[HOOK] Installed v0.4 RE9 + Jedi FL 11_0 Translation & WaveOps=FALSE Hooks");
     }
     return hr;
 }
@@ -270,14 +295,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             }
         }
 
-        std::wstring spoofBuf(16, L'\0');
-        DWORD spoofLen = GetEnvironmentVariableW(L"SPOOFER_SPOOF_12_0", &spoofBuf[0], 16);
-        if (spoofLen > 0) {
-            spoofBuf.resize(spoofLen);
-            if (spoofBuf == L"1") g_Spoof12_0 = true;
-        }
-
-        Log("=== SpooferDLL v0.3 (FL 11_0 Translation + Null-PSO Guard) Attached ===");
+        Log("=== SpooferDLL v0.4 (RE9 + Jedi FL 11_0 Translation) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
