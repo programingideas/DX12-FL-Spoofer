@@ -187,6 +187,14 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
         Log("[GUARD] Bypassed inlined null HashMap lookup #4 (0x056ca5d8)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // Fix 6: RE9 inlined uninitialized shader HashMap lookup #5 -> jump to [r15] null check (+0x0a4c7522)
+    if (code == 0xC0000005 && ctx->Rax == 0 && offset == 0x0a4c7416) {
+        ctx->R15 = ctx->Rsp + 0x20;
+        *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
+        ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x0a4c7522;
+        Log("[GUARD] Bypassed inlined null HashMap lookup #5 (0x0a4c7416)");
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
 
     if (code == 0xC0000005) {
         std::ostringstream oss;
@@ -504,7 +512,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v1.6 Quad-HashMap Bypass + Fallback GPU-VA");
+        Log("[HOOK] Installed v1.7 Penta-HashMap Bypass + Fallback GPU-VA");
     }
     return hr;
 }
@@ -531,7 +539,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v1.6 (Quad-HashMap Bypass + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v1.7 (Penta-HashMap Bypass + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
