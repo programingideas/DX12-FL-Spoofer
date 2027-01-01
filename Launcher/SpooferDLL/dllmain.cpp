@@ -297,15 +297,27 @@ HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UIN
     return hr;
 }
 
-void HookSwapChainInstance(IDXGISwapChain* pSwap) {
-    if (!pSwap) return;
-    void** scVt = *reinterpret_cast<void***>(pSwap);
+void HookSingleSwapChainVTable(IUnknown* pUnk, const char* label) {
+    if (!pUnk) return;
+    void** scVt = *reinterpret_cast<void***>(pUnk);
     if (g_HookedSwapChainVts.insert(scVt[9]).second) {
         MH_CreateHook(scVt[9],  &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
         MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
         MH_EnableHook(scVt[9]);
         MH_EnableHook(scVt[13]);
-        Log("[HOOK] Hooked SwapChain VTable GetBuffer & ResizeBuffers");
+        Log(std::string("[HOOK] Hooked ") + label + " VTable GetBuffer & ResizeBuffers");
+    }
+}
+
+void HookSwapChainInstance(IDXGISwapChain* pSwap) {
+    if (!pSwap) return;
+    HookSingleSwapChainVTable(pSwap, "IDXGISwapChain1");
+
+    // Also QueryInterface for IDXGISwapChain3 tear-off interface used by RE9!
+    IDXGISwapChain3* pSwap3 = nullptr;
+    if (SUCCEEDED(pSwap->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&pSwap3))) && pSwap3) {
+        HookSingleSwapChainVTable(pSwap3, "IDXGISwapChain3");
+        pSwap3->Release();
     }
 }
 
@@ -567,7 +579,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v1.9 All-Factory DXGI + Penta-HashMap Suite");
+        Log("[HOOK] Installed v2.0 IDXGISwapChain3 Tear-Off + Penta-HashMap Suite");
     }
     return hr;
 }
@@ -594,7 +606,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v1.9 (All-Factory DXGI + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v2.0 (IDXGISwapChain3 Tear-Off + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
