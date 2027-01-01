@@ -30,12 +30,13 @@ typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, v
 typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+typedef HRESULT(WINAPI* PFN_GetBuffer)(IDXGISwapChain*, UINT, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 typedef HRESULT(WINAPI* PFN_CreateCommandQueue)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateCommandAllocator)(ID3D12Device*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateCommandList)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateGraphicsPipelineState)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateComputePipelineState)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
-typedef HRESULT(WINAPI* PFN_CreateRootSignature)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
 typedef void(WINAPI* PFN_ExecuteCommandLists)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
 typedef HRESULT(WINAPI* PFN_CmdListClose)(ID3D12GraphicsCommandList*);
@@ -51,12 +52,13 @@ PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
+PFN_GetBuffer orig_GetBuffer = nullptr;
+PFN_ResizeBuffers orig_ResizeBuffers = nullptr;
 PFN_CreateCommandQueue orig_CreateCommandQueue = nullptr;
 PFN_CreateCommandAllocator orig_CreateCommandAllocator = nullptr;
 PFN_CreateCommandList orig_CreateCommandList = nullptr;
 PFN_CreateGraphicsPipelineState orig_CreateGraphicsPipelineState = nullptr;
 PFN_CreateComputePipelineState orig_CreateComputePipelineState = nullptr;
-PFN_CreateRootSignature orig_CreateRootSignature = nullptr;
 PFN_ExecuteCommandLists orig_ExecuteCommandLists = nullptr;
 
 PFN_CmdListClose orig_CmdListClose = nullptr;
@@ -70,6 +72,7 @@ ID3D12Device* g_MainDevice = nullptr;
 bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
+bool g_SwapChainHooked = false;
 bool g_CommandListHooked = false;
 bool g_ReportedRemoval = false;
 uint64_t g_DroppedCount = 0;
@@ -171,16 +174,46 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
     return hr;
 }
 
+HRESULT WINAPI hooked_GetBuffer(IDXGISwapChain* pSwap, UINT Buffer, REFIID riid, void** ppSurface) {
+    HRESULT hr = orig_GetBuffer(pSwap, Buffer, riid, ppSurface);
+    if (FAILED(hr)) {
+        Log("[DXGI] GetBuffer(Buf=" + std::to_string(Buffer) + ") failed (" + HexHr(hr) + ") -> Retrying Buf=0");
+        hr = orig_GetBuffer(pSwap, 0, riid, ppSurface);
+        Log("[DXGI] GetBuffer(Buf=0) retry -> " + HexHr(hr));
+    }
+    return hr;
+}
+
+HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) {
+    UINT safeFlags = SwapChainFlags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    HRESULT hr = orig_ResizeBuffers(pSwap, BufferCount, Width, Height, NewFormat, safeFlags);
+    Log("[DXGI] ResizeBuffers(Count=" + std::to_string(BufferCount) + ", Fmt=" + std::to_string(NewFormat) + ") -> " + HexHr(hr));
+    return hr;
+}
+
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
+    HRESULT hr = E_FAIL;
     if (pDesc) {
         DXGI_SWAP_CHAIN_DESC1 safeDesc = *pDesc;
         safeDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-        HRESULT hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
-        Log("[DXGI] CreateSwapChainForHwnd(Fmt=" + std::to_string(safeDesc.Format) + ") -> " + HexHr(hr));
-        return hr;
+        hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, &safeDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+        Log("[DXGI] CreateSwapChainForHwnd(Count=" + std::to_string(safeDesc.BufferCount) + ", Fmt=" + std::to_string(safeDesc.Format) + ") -> " + HexHr(hr));
+    } else {
+        hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
     }
-    return orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainHooked) {
+        g_SwapChainHooked = true;
+        void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
+        // IDXGISwapChain VTable: 9 = GetBuffer, 13 = ResizeBuffers
+        MH_CreateHook(scVt[9],  &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
+        MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
+        MH_EnableHook(scVt[9]);
+        MH_EnableHook(scVt[13]);
+        Log("[HOOK] Installed IDXGISwapChain GetBuffer & ResizeBuffers hooks");
+    }
+    return hr;
 }
 
 void InstallRealSystemDxgiHooks() {
@@ -209,7 +242,7 @@ HRESULT WINAPI hooked_CmdListClose(ID3D12GraphicsCommandList* pCmdList) {
         if (g_DroppedCount <= 20 || (g_DroppedCount % 200 == 0)) {
             Log("[GUARD] Masked CommandList::Close() failure (" + HexHr(hr) + ") -> Returning S_OK (#" + std::to_string(g_DroppedCount) + ")");
         }
-        return S_OK; // Prevent RE9 from throwing Fatal D3D error (0x80070057)!
+        return S_OK;
     }
     return hr;
 }
@@ -350,19 +383,12 @@ HRESULT WINAPI hooked_CreateCommandList(ID3D12Device* pThis, UINT nodeMask, D3D1
     return hr;
 }
 
-HRESULT WINAPI hooked_CreateRootSignature(ID3D12Device* pThis, UINT nodeMask, const void* pBlob, SIZE_T blobLen, REFIID riid, void** ppRootSig) {
-    HRESULT hr = orig_CreateRootSignature(pThis, nodeMask, pBlob, blobLen, riid, ppRootSig);
-    if (FAILED(hr)) Log("[ERR] CreateRootSignature failed (" + HexHr(hr) + ")");
-    return hr;
-}
-
 HRESULT WINAPI hooked_CreateGraphicsPipelineState(ID3D12Device* pThis, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPSO) {
     HRESULT hr = orig_CreateGraphicsPipelineState(pThis, pDesc, riid, ppPSO);
     if (FAILED(hr) && pDesc) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateGraphicsPipelineState(pThis, &fallbackDesc, riid, ppPSO);
-        if (FAILED(hr)) Log("[ERR] Graphics PSO failed (" + HexHr(hr) + ")");
     }
     return hr;
 }
@@ -373,7 +399,6 @@ HRESULT WINAPI hooked_CreateComputePipelineState(ID3D12Device* pThis, const D3D1
         D3D12_COMPUTE_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateComputePipelineState(pThis, &fallbackDesc, riid, ppPSO);
-        if (FAILED(hr)) Log("[ERR] Compute PSO failed (" + HexHr(hr) + ")");
     }
     return hr;
 }
@@ -408,9 +433,8 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 11), &hooked_CreateComputePipelineState, reinterpret_cast<void**>(&orig_CreateComputePipelineState));
         MH_CreateHook(*(vt + 12), &hooked_CreateCommandList, reinterpret_cast<void**>(&orig_CreateCommandList));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
-        MH_CreateHook(*(vt + 16), &hooked_CreateRootSignature, reinterpret_cast<void**>(&orig_CreateRootSignature));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v1.1 CmdList::Close S_OK Mask + RootSig Tracer");
+        Log("[HOOK] Installed v1.2 SwapChain GetBuffer/ResizeBuffers + CmdList Guard");
     }
     return hr;
 }
@@ -437,7 +461,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v1.1 (CmdList::Close S_OK Mask + RootSig Tracer) Attached ===");
+        Log("=== SpooferDLL v1.2 (SwapChain GetBuffer/ResizeBuffers + CmdList Guard) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
