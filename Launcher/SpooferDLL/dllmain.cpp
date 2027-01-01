@@ -38,6 +38,7 @@ typedef HRESULT(WINAPI* PFN_CreateGraphicsPipelineState)(ID3D12Device*, const D3
 typedef HRESULT(WINAPI* PFN_CreateComputePipelineState)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateCommittedResource)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
 typedef void(WINAPI* PFN_ExecuteCommandLists)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+typedef void(WINAPI* PFN_Re9ReportD3DError)(HRESULT, void*, int, const char*);
 
 typedef HRESULT(WINAPI* PFN_CmdListClose)(ID3D12GraphicsCommandList*);
 typedef HRESULT(WINAPI* PFN_CmdListReset)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
@@ -60,6 +61,7 @@ PFN_CreateGraphicsPipelineState orig_CreateGraphicsPipelineState = nullptr;
 PFN_CreateComputePipelineState orig_CreateComputePipelineState = nullptr;
 PFN_CreateCommittedResource orig_CreateCommittedResource = nullptr;
 PFN_ExecuteCommandLists orig_ExecuteCommandLists = nullptr;
+PFN_Re9ReportD3DError orig_Re9ReportD3DError = nullptr;
 
 PFN_CmdListClose orig_CmdListClose = nullptr;
 PFN_CmdListReset orig_CmdListReset = nullptr;
@@ -77,11 +79,12 @@ bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
 bool g_CommandListHooked = false;
-bool g_Re9GetBufferPatched = false;
+bool g_Re9ErrorHooked = false;
 bool g_ReportedRemoval = false;
 uint64_t g_DroppedCount = 0;
 uint64_t g_NullGpuVaFixes = 0;
 uint64_t g_HashBypassCount = 0;
+uint64_t g_SuppressedD3DErrors = 0;
 std::wstring g_SpooferDir;
 
 std::mutex g_StateMutex;
@@ -156,24 +159,31 @@ void EnsureFallbackResources() {
     }
 }
 
-void InstallRe9GetBufferPatch() {
-    if (g_Re9GetBufferPatched) return;
+void WINAPI hooked_Re9ReportD3DError(HRESULT hr, void* pObj, int category, const char* msg) {
+    g_SuppressedD3DErrors++;
+    if (g_SuppressedD3DErrors <= 25) {
+        std::string safeMsg = "unknown";
+        if (msg && !IsBadStringPtrA(msg, 256)) {
+            safeMsg = msg;
+        }
+        Log("[RE9_D3D_ERR] Suppressed Fatal D3D Error #" + std::to_string(g_SuppressedD3DErrors) +
+            " hr=" + HexHr(hr) + " cat=" + std::to_string(category) + " msg=\"" + safeMsg + "\"");
+    }
+    // Return cleanly so RE9 continues instead of crashing!
+}
+
+void InstallRe9ErrorSuppressor() {
+    if (g_Re9ErrorHooked) return;
     HMODULE hRe9 = GetModuleHandleW(L"re9.exe");
     if (!hRe9) hRe9 = GetModuleHandleW(nullptr);
     if (!hRe9) return;
 
-    // Bypass the fatal crash handler at re9.exe + 0x0027e591 ("DXGISwapchain::GetBuffer 0x%x")
-    // Redirecting 0x0027e591 -> 0x0027e4f8 (rel32 = 0x0027e4f8 - 0x0027e596 = -158 = 0xFFFFFF62)
-    uint8_t* pFatalBlock = reinterpret_cast<uint8_t*>(hRe9) + 0x0027e591;
-    if (pFatalBlock[0] == 0x48 && pFatalBlock[1] == 0x8B && pFatalBlock[2] == 0x96) {
-        DWORD oldProt = 0;
-        if (VirtualProtect(pFatalBlock, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-            pFatalBlock[0] = 0xE9;
-            *reinterpret_cast<int32_t*>(pFatalBlock + 1) = static_cast<int32_t>(0x0027e4f8 - 0x0027e596);
-            VirtualProtect(pFatalBlock, 5, oldProt, &oldProt);
-            FlushInstructionCache(GetCurrentProcess(), pFatalBlock, 5);
-            g_Re9GetBufferPatched = true;
-            Log("[HOOK] Redirected fatal GetBuffer error block (0x0027e591 -> 0x0027e4f8)!");
+    uint8_t* pReportFn = reinterpret_cast<uint8_t*>(hRe9) + 0x05a46aa0;
+    if (pReportFn[0] == 0x41 && pReportFn[1] == 0x57 && pReportFn[2] == 0x41 && pReportFn[3] == 0x56) {
+        if (MH_CreateHook(pReportFn, &hooked_Re9ReportD3DError, reinterpret_cast<void**>(&orig_Re9ReportD3DError)) == MH_OK) {
+            MH_EnableHook(pReportFn);
+            g_Re9ErrorHooked = true;
+            Log("[HOOK] Hooked re9.exe + 0x05a46aa0 (Fatal D3D Error Suppressor)!");
         }
     }
 }
@@ -295,7 +305,7 @@ HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UIN
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
     EnsureFallbackResources();
-    InstallRe9GetBufferPatch();
+    InstallRe9ErrorSuppressor();
     HRESULT hr = E_FAIL;
     if (pDesc) {
         DXGI_SWAP_CHAIN_DESC1 safeDesc = *pDesc;
@@ -539,7 +549,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v2.6 Fatal-GetBuffer-Jump Bypass + Penta-HashMap");
+        Log("[HOOK] Installed v2.7 Central Fatal-D3D-Error Suppressor + Penta-HashMap");
     }
     return hr;
 }
@@ -566,7 +576,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v2.6 (Fatal-GetBuffer-Jump Bypass + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v2.7 (Central Fatal-D3D-Error Suppressor + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
