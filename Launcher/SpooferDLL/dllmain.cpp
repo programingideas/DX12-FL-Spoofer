@@ -191,7 +191,6 @@ void InstallRe9ErrorSuppressor() {
         }
     }
 }
-
 LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     DWORD code = pEx->ExceptionRecord->ExceptionCode;
     if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
@@ -227,21 +226,21 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (code == 0xC0000005 && ctx->Rax == 0 && offset == 0x056deb3d) {
         if (ctx->R15) *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
         ctx->Rip += 0x5B;
-        if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #2 (0x056deb3d)");
+        if (++g_HashBypassCount <= 8) Log("[GUARD] Bypassed null HashMap #2 (0x056deb3d)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Fix 4: RE9 inlined uninitialized shader HashMap lookup #3 -> set R11=0 and continue at +0x0561b165
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x0561b267) {
         ctx->R11 = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x0561b165;
-        if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #3 (0x0561b267)");
+        if (++g_HashBypassCount <= 8) Log("[GUARD] Bypassed null HashMap #3 (0x0561b267)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Fix 5: RE9 inlined uninitialized shader HashMap lookup #4 -> set R10=0 and continue at +0x056ca38c
     if (code == 0xC0000005 && ctx->Rdx == 0 && offset == 0x056ca5d8) {
         ctx->R10 = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x056ca38c;
-        if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #4 (0x056ca5d8)");
+        if (++g_HashBypassCount <= 8) Log("[GUARD] Bypassed null HashMap #4 (0x056ca5d8)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Fix 6: RE9 inlined uninitialized shader HashMap lookup #5 -> jump to [r15] null check (+0x0a4c7522)
@@ -249,7 +248,7 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
         ctx->R15 = ctx->Rsp + 0x20;
         *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x0a4c7522;
-        if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #5 (0x0a4c7416)");
+        if (++g_HashBypassCount <= 8) Log("[GUARD] Bypassed null HashMap #5 (0x0a4c7416)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Fix 7: RE9 null R10->AddRef() when SwapChain backbuffer is null (+0x053c8e73 -> +0x053c8e81)
@@ -270,6 +269,12 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
         ctx->Rax = 0;
         ctx->Rip += 10;
         if (++g_SwapChainNullFixes <= 6) Log("[GUARD] Bypassed null GetResource at 0x000661d9");
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Fix 10: RE9 inlined uninitialized HashMap lookup #6 -> jump to cache-miss path (+0x05521e84)
+    if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x05521e67) {
+        ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x05521e84;
+        if (++g_HashBypassCount <= 10) Log("[GUARD] Bypassed null HashMap #6 (0x05521e67)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
@@ -579,7 +584,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v3.0 9-Fix RE9 Engine Bypass + Low-Overhead Loop");
+        Log("[HOOK] Installed v3.1 10-Fix RE9 Engine Bypass + Jedi Suite");
     }
     return hr;
 }
@@ -606,7 +611,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v3.0 (9-Fix RE9 Engine Bypass + Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v3.1 (10-Fix RE9 Engine Bypass + Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
