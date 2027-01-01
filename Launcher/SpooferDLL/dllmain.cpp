@@ -28,9 +28,7 @@ static const GUID kIID_ID3D12Device10 = { 0x517f8718, 0xaa66, 0x49f9, { 0xb0, 0x
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
 typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
-typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
-typedef HRESULT(WINAPI* PFN_CreateSwapChain)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 typedef HRESULT(WINAPI* PFN_GetBuffer)(IDXGISwapChain*, UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
@@ -55,10 +53,6 @@ PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SwapChainQueryInterface = nullptr;
-PFN_CreateDXGIFactory1 orig_CreateDXGIFactory1 = nullptr;
-PFN_CreateDXGIFactory2 orig_CreateDXGIFactory2 = nullptr;
-PFN_CreateDXGIFactory2 orig_SlCreateDXGIFactory2 = nullptr;
-PFN_CreateSwapChain orig_CreateSwapChain = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
 PFN_GetBuffer orig_GetBuffer = nullptr;
 PFN_ResizeBuffers orig_ResizeBuffers = nullptr;
@@ -84,6 +78,7 @@ D3D12_GPU_VIRTUAL_ADDRESS g_FallbackGpuVA = 0;
 
 bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
+bool g_DxgiHooked = false;
 bool g_CommandListHooked = false;
 bool g_ReportedRemoval = false;
 uint64_t g_DroppedCount = 0;
@@ -95,7 +90,6 @@ std::mutex g_StateMutex;
 std::unordered_map<ID3D12GraphicsCommandList*, bool> g_CmdListHasNullPSO;
 std::unordered_set<ID3D12CommandList*> g_BrokenCmdLists;
 std::unordered_set<void*> g_HookedQueues;
-std::unordered_set<void*> g_HookedFactoryVts;
 std::unordered_set<void*> g_HookedSwapChainVts;
 
 void Log(const std::string& msg) {
@@ -118,23 +112,6 @@ void CheckDeviceAlive(const std::string& stage) {
         g_ReportedRemoval = true;
         Log("[BINGO] Device removed right after " + stage + " -> Reason=" + HexHr(reason));
     }
-}
-
-void* ResolveJmpThunk(void* pFn) {
-    if (!pFn) return nullptr;
-    uint8_t* p = static_cast<uint8_t*>(pFn);
-    for (int i = 0; i < 4; ++i) {
-        if (p[0] == 0xE9) {
-            int32_t rel = *reinterpret_cast<int32_t*>(p + 1);
-            p = p + 5 + rel;
-        } else if (p[0] == 0xFF && p[1] == 0x25) {
-            int32_t rel = *reinterpret_cast<int32_t*>(p + 2);
-            p = *reinterpret_cast<uint8_t**>(p + 6 + rel);
-        } else {
-            break;
-        }
-    }
-    return p;
 }
 void EnsureFallbackResources() {
     if (!g_MainDevice || !orig_CreateCommittedResource) return;
@@ -328,40 +305,17 @@ HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UIN
 void HookSingleSwapChainVTable(IUnknown* pUnk, const char* label) {
     if (!pUnk) return;
     void** scVt = *reinterpret_cast<void***>(pUnk);
-    void* pQi  = ResolveJmpThunk(scVt[0]);
-    void* pGet = ResolveJmpThunk(scVt[9]);
-    void* pRes = ResolveJmpThunk(scVt[13]);
-
-    if (pGet && g_HookedSwapChainVts.insert(pGet).second) {
-        MH_STATUS s1 = MH_CreateHook(pGet, &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
-        if (s1 == MH_OK) MH_EnableHook(pGet);
+    if (g_HookedSwapChainVts.insert(scVt[9]).second) {
+        MH_STATUS s1 = MH_CreateHook(scVt[9], &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
+        if (s1 == MH_OK) MH_EnableHook(scVt[9]);
         Log(std::string("[HOOK] ") + label + " GetBuffer MH=" + std::to_string(s1));
     }
-    if (pRes && g_HookedSwapChainVts.insert(pRes).second) {
-        if (MH_CreateHook(pRes, &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers)) == MH_OK) MH_EnableHook(pRes);
+    if (g_HookedSwapChainVts.insert(scVt[13]).second) {
+        if (MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers)) == MH_OK) MH_EnableHook(scVt[13]);
     }
-    if (pQi && g_HookedSwapChainVts.insert(pQi).second) {
-        if (MH_CreateHook(pQi, &hooked_SwapChainQueryInterface, reinterpret_cast<void**>(&orig_SwapChainQueryInterface)) == MH_OK) MH_EnableHook(pQi);
+    if (g_HookedSwapChainVts.insert(scVt[0]).second) {
+        if (MH_CreateHook(scVt[0], &hooked_SwapChainQueryInterface, reinterpret_cast<void**>(&orig_SwapChainQueryInterface)) == MH_OK) MH_EnableHook(scVt[0]);
     }
-}
-
-void HookSwapChainInstance(IDXGISwapChain* pSwap) {
-    if (!pSwap) return;
-    HookSingleSwapChainVTable(pSwap, "IDXGISwapChain1");
-
-    IDXGISwapChain3* pSwap3 = nullptr;
-    if (SUCCEEDED(pSwap->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&pSwap3))) && pSwap3) {
-        HookSingleSwapChainVTable(pSwap3, "IDXGISwapChain3");
-        pSwap3->Release();
-    }
-}
-
-HRESULT WINAPI hooked_CreateSwapChain(IDXGIFactory* pThis, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain) {
-    EnsureFallbackResources();
-    if (pDesc) pDesc->Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    HRESULT hr = orig_CreateSwapChain(pThis, pDevice, pDesc, ppSwapChain);
-    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) HookSwapChainInstance(*ppSwapChain);
-    return hr;
 }
 
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
@@ -376,39 +330,28 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
     } else {
         hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
     }
-    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) HookSwapChainInstance(*ppSwapChain);
-    return hr;
-}
-
-void HookFactoryInstance(void* pFac) {
-    if (!pFac) return;
-    void** facVt = *reinterpret_cast<void***>(pFac);
-    void* pCreate1 = ResolveJmpThunk(facVt[10]);
-    void* pCreate2 = ResolveJmpThunk(facVt[15]);
-    if (pCreate2 && g_HookedFactoryVts.insert(pCreate2).second) {
-        MH_CreateHook(pCreate1, &hooked_CreateSwapChain, reinterpret_cast<void**>(&orig_CreateSwapChain));
-        MH_CreateHook(pCreate2, &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
-        MH_EnableHook(pCreate1);
-        MH_EnableHook(pCreate2);
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
+        HookSingleSwapChainVTable(*ppSwapChain, "IDXGISwapChain1");
     }
-}
-
-HRESULT WINAPI hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    HRESULT hr = orig_CreateDXGIFactory1(riid, ppFactory);
-    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryInstance(*ppFactory);
     return hr;
 }
 
-HRESULT WINAPI hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
-    HRESULT hr = orig_CreateDXGIFactory2(Flags, riid, ppFactory);
-    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryInstance(*ppFactory);
-    return hr;
-}
-
-HRESULT WINAPI hooked_SlCreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
-    HRESULT hr = orig_SlCreateDXGIFactory2(Flags, riid, ppFactory);
-    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryInstance(*ppFactory);
-    return hr;
+void InstallRealSystemDxgiHooks() {
+    if (g_DxgiHooked) return;
+    g_DxgiHooked = true;
+    wchar_t sysDir[MAX_PATH];
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    HMODULE hSysDxgi = LoadLibraryW((std::wstring(sysDir) + L"\\dxgi.dll").c_str());
+    if (!hSysDxgi) return;
+    auto fnCreateFac2 = reinterpret_cast<PFN_CreateDXGIFactory2>(GetProcAddress(hSysDxgi, "CreateDXGIFactory2"));
+    if (!fnCreateFac2) return;
+    IDXGIFactory2* pFac2 = nullptr;
+    if (SUCCEEDED(fnCreateFac2(0, __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pFac2))) && pFac2) {
+        void** facVt = *reinterpret_cast<void***>(pFac2);
+        MH_CreateHook(*(facVt + 15), &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
+        MH_EnableHook(*(facVt + 15));
+        pFac2->Release();
+    }
 }
 
 HRESULT WINAPI hooked_CmdListClose(ID3D12GraphicsCommandList* pCmdList) {
@@ -540,8 +483,8 @@ HRESULT WINAPI hooked_CreateCommandQueue(ID3D12Device* pThis, const D3D12_COMMAN
     HRESULT hr = orig_CreateCommandQueue(pThis, pDesc, riid, ppQueue);
     if (SUCCEEDED(hr) && ppQueue && *ppQueue) {
         void** qVt = *reinterpret_cast<void***>(*ppQueue);
-        void* pExec = ResolveJmpThunk(qVt[10]);
-        if (pExec && g_HookedQueues.insert(pExec).second) {
+        void* pExec = qVt[10];
+        if (g_HookedQueues.insert(pExec).second) {
             MH_CreateHook(pExec, &hooked_ExecuteCommandLists, reinterpret_cast<void**>(&orig_ExecuteCommandLists));
             MH_EnableHook(pExec);
         }
@@ -594,6 +537,8 @@ D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
 }
 
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
+    InstallRealSystemDxgiHooks();
+
     D3D_FEATURE_LEVEL actualLevel = MinimumFeatureLevel;
     D3D_FEATURE_LEVEL nativeMax = DetectNativeMaxFeatureLevel(pAdapter);
     if (MinimumFeatureLevel > nativeMax) actualLevel = nativeMax;
@@ -616,7 +561,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v2.1 Thunk-Resolver SwapChain QI + Penta-HashMap Suite");
+        Log("[HOOK] Installed v2.2 Clean SwapChainQI + Penta-HashMap Suite");
     }
     return hr;
 }
@@ -643,20 +588,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v2.1 (Thunk-Resolver SwapChain QI + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v2.2 (Clean SwapChainQI + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
             }
-            HMODULE hDxgi = LoadLibraryW(L"dxgi.dll");
-            if (hDxgi) {
-                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory1"), &hooked_CreateDXGIFactory1, reinterpret_cast<void**>(&orig_CreateDXGIFactory1));
-                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory2"), &hooked_CreateDXGIFactory2, reinterpret_cast<void**>(&orig_CreateDXGIFactory2));
-            }
             MH_CreateHookApi(L"sl.interposer.dll", "D3D12CreateDevice", &hooked_SlD3D12CreateDevice, reinterpret_cast<void**>(&orig_SlD3D12CreateDevice));
-            MH_CreateHookApi(L"sl.interposer.dll", "CreateDXGIFactory2", &hooked_SlCreateDXGIFactory2, reinterpret_cast<void**>(&orig_SlCreateDXGIFactory2));
             MH_EnableHook(MH_ALL_HOOKS);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
