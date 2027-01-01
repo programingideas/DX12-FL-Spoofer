@@ -35,6 +35,7 @@ typedef HRESULT(WINAPI* PFN_CreateCommandAllocator)(ID3D12Device*, D3D12_COMMAND
 typedef HRESULT(WINAPI* PFN_CreateCommandList)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateGraphicsPipelineState)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateComputePipelineState)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateRootSignature)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
 typedef void(WINAPI* PFN_ExecuteCommandLists)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
 typedef HRESULT(WINAPI* PFN_CmdListClose)(ID3D12GraphicsCommandList*);
@@ -55,6 +56,7 @@ PFN_CreateCommandAllocator orig_CreateCommandAllocator = nullptr;
 PFN_CreateCommandList orig_CreateCommandList = nullptr;
 PFN_CreateGraphicsPipelineState orig_CreateGraphicsPipelineState = nullptr;
 PFN_CreateComputePipelineState orig_CreateComputePipelineState = nullptr;
+PFN_CreateRootSignature orig_CreateRootSignature = nullptr;
 PFN_ExecuteCommandLists orig_ExecuteCommandLists = nullptr;
 
 PFN_CmdListClose orig_CmdListClose = nullptr;
@@ -70,6 +72,7 @@ bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
 bool g_CommandListHooked = false;
 bool g_ReportedRemoval = false;
+uint64_t g_DroppedCount = 0;
 std::wstring g_SpooferDir;
 
 std::mutex g_StateMutex;
@@ -202,7 +205,11 @@ HRESULT WINAPI hooked_CmdListClose(ID3D12GraphicsCommandList* pCmdList) {
     if (FAILED(hr)) {
         std::lock_guard<std::mutex> lock(g_StateMutex);
         g_BrokenCmdLists.insert(pCmdList);
-        Log("[GUARD] CommandList::Close() FAILED (" + HexHr(hr) + ") Type=" + std::to_string(pCmdList->GetType()) + " -> Marked broken!");
+        g_DroppedCount++;
+        if (g_DroppedCount <= 20 || (g_DroppedCount % 200 == 0)) {
+            Log("[GUARD] Masked CommandList::Close() failure (" + HexHr(hr) + ") -> Returning S_OK (#" + std::to_string(g_DroppedCount) + ")");
+        }
+        return S_OK; // Prevent RE9 from throwing Fatal D3D error (0x80070057)!
     }
     return hr;
 }
@@ -226,8 +233,6 @@ void WINAPI hooked_ExecuteCommandLists(ID3D12CommandQueue* pQueue, UINT NumComma
         for (UINT i = 0; i < NumCommandLists; ++i) {
             if (ppCommandLists[i] && g_BrokenCmdLists.find(ppCommandLists[i]) == g_BrokenCmdLists.end()) {
                 validLists.push_back(ppCommandLists[i]);
-            } else {
-                Log("[GUARD] Dropped broken CommandList from ExecuteCommandLists!");
             }
         }
     }
@@ -345,12 +350,19 @@ HRESULT WINAPI hooked_CreateCommandList(ID3D12Device* pThis, UINT nodeMask, D3D1
     return hr;
 }
 
+HRESULT WINAPI hooked_CreateRootSignature(ID3D12Device* pThis, UINT nodeMask, const void* pBlob, SIZE_T blobLen, REFIID riid, void** ppRootSig) {
+    HRESULT hr = orig_CreateRootSignature(pThis, nodeMask, pBlob, blobLen, riid, ppRootSig);
+    if (FAILED(hr)) Log("[ERR] CreateRootSignature failed (" + HexHr(hr) + ")");
+    return hr;
+}
+
 HRESULT WINAPI hooked_CreateGraphicsPipelineState(ID3D12Device* pThis, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc, REFIID riid, void** ppPSO) {
     HRESULT hr = orig_CreateGraphicsPipelineState(pThis, pDesc, riid, ppPSO);
     if (FAILED(hr) && pDesc) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateGraphicsPipelineState(pThis, &fallbackDesc, riid, ppPSO);
+        if (FAILED(hr)) Log("[ERR] Graphics PSO failed (" + HexHr(hr) + ")");
     }
     return hr;
 }
@@ -361,6 +373,7 @@ HRESULT WINAPI hooked_CreateComputePipelineState(ID3D12Device* pThis, const D3D1
         D3D12_COMPUTE_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateComputePipelineState(pThis, &fallbackDesc, riid, ppPSO);
+        if (FAILED(hr)) Log("[ERR] Compute PSO failed (" + HexHr(hr) + ")");
     }
     return hr;
 }
@@ -395,8 +408,9 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 11), &hooked_CreateComputePipelineState, reinterpret_cast<void**>(&orig_CreateComputePipelineState));
         MH_CreateHook(*(vt + 12), &hooked_CreateCommandList, reinterpret_cast<void**>(&orig_CreateCommandList));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
+        MH_CreateHook(*(vt + 16), &hooked_CreateRootSignature, reinterpret_cast<void**>(&orig_CreateRootSignature));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v1.0 Broken-CmdList Dropper & FL 11_0 Translation");
+        Log("[HOOK] Installed v1.1 CmdList::Close S_OK Mask + RootSig Tracer");
     }
     return hr;
 }
@@ -423,7 +437,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v1.0 (Broken-CmdList Dropper + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v1.1 (CmdList::Close S_OK Mask + RootSig Tracer) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
