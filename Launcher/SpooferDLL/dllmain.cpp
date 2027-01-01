@@ -151,29 +151,9 @@ void EnsureFallbackResources() {
         rtDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
-        HRESULT hr = orig_CreateCommittedResource(g_MainDevice, &heapProps, D3D12_HEAP_FLAG_NONE, &rtDesc,
+        orig_CreateCommittedResource(g_MainDevice, &heapProps, D3D12_HEAP_FLAG_NONE, &rtDesc,
             D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_FallbackRenderTarget));
-        Log("[INIT] Fallback 1920x1080 RT alloc -> " + HexHr(hr));
     }
-}
-
-HRESULT WINAPI SafeRe9GetBuffer(IDXGISwapChain* pSwap, UINT Buffer, REFIID riid, void** ppSurface) {
-    HRESULT hr = E_INVALIDARG;
-    if (pSwap) {
-        hr = pSwap->GetBuffer(Buffer, riid, ppSurface);
-        if (FAILED(hr) && Buffer != 0) hr = pSwap->GetBuffer(0, riid, ppSurface);
-        if (FAILED(hr) && Buffer != 1) hr = pSwap->GetBuffer(1, riid, ppSurface);
-    }
-    if (FAILED(hr) && ppSurface) {
-        EnsureFallbackResources();
-        if (g_FallbackRenderTarget) {
-            g_FallbackRenderTarget->AddRef();
-            *ppSurface = g_FallbackRenderTarget;
-            Log("[DXGI] Re9 GetBuffer(Buf=" + std::to_string(Buffer) + ") intercepted (" + HexHr(hr) + ") -> Supplied Fallback RT!");
-            return S_OK;
-        }
-    }
-    return hr;
 }
 
 void InstallRe9GetBufferPatch() {
@@ -182,42 +162,18 @@ void InstallRe9GetBufferPatch() {
     if (!hRe9) hRe9 = GetModuleHandleW(nullptr);
     if (!hRe9) return;
 
-    uint8_t* pSite = reinterpret_cast<uint8_t*>(hRe9) + 0x0027e4b0;
-    if (pSite[0] == 0xFF && pSite[1] == 0x50 && pSite[2] == 0x48 && pSite[3] == 0x85 && pSite[4] == 0xC0) {
-        uint8_t* pStub = nullptr;
-        uintptr_t baseAddr = reinterpret_cast<uintptr_t>(pSite);
-        for (uintptr_t offset = 0x10000; offset < 0x70000000; offset += 0x10000) {
-            pStub = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(baseAddr - offset), 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-            if (pStub) break;
-        }
-        if (pStub) {
-            // Proper x64 ABI stub with 40-byte shadow space + stack alignment:
-            // 0:  48 83 EC 28             sub rsp, 28h
-            // 4:  FF 15 06 00 00 00       call qword ptr [rip+6]  -> offset 16 (&SafeRe9GetBuffer)
-            // 10: 48 83 C4 28             add rsp, 28h
-            // 14: EB 08                   jmp +8 (to offset 24)
-            // 16: <8-byte addr of SafeRe9GetBuffer>
-            // 24: 85 C0                   test eax, eax
-            // 26: E9 <rel32 back to pSite + 5>
-            pStub[0] = 0x48; pStub[1] = 0x83; pStub[2] = 0xEC; pStub[3] = 0x28;
-            pStub[4] = 0xFF; pStub[5] = 0x15; pStub[6] = 0x06; pStub[7] = 0x00; pStub[8] = 0x00; pStub[9] = 0x00;
-            pStub[10] = 0x48; pStub[11] = 0x83; pStub[12] = 0xC4; pStub[13] = 0x28;
-            pStub[14] = 0xEB; pStub[15] = 0x08;
-            *reinterpret_cast<void**>(pStub + 16) = reinterpret_cast<void*>(&SafeRe9GetBuffer);
-            pStub[24] = 0x85; pStub[25] = 0xC0;
-            pStub[26] = 0xE9;
-            int32_t backRel = static_cast<int32_t>((pSite + 5) - (pStub + 31));
-            *reinterpret_cast<int32_t*>(pStub + 27) = backRel;
-
-            DWORD oldProt = 0;
-            if (VirtualProtect(pSite, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
-                pSite[0] = 0xE9;
-                *reinterpret_cast<int32_t*>(pSite + 1) = static_cast<int32_t>(pStub - (pSite + 5));
-                VirtualProtect(pSite, 5, oldProt, &oldProt);
-                FlushInstructionCache(GetCurrentProcess(), pSite, 5);
-                g_Re9GetBufferPatched = true;
-                Log("[HOOK] Installed x64-aligned inline patch at re9.exe + 0x0027e4b0 (GetBuffer)!");
-            }
+    // Bypass the fatal crash handler at re9.exe + 0x0027e591 ("DXGISwapchain::GetBuffer 0x%x")
+    // Redirecting 0x0027e591 -> 0x0027e4f8 (rel32 = 0x0027e4f8 - 0x0027e596 = -158 = 0xFFFFFF62)
+    uint8_t* pFatalBlock = reinterpret_cast<uint8_t*>(hRe9) + 0x0027e591;
+    if (pFatalBlock[0] == 0x48 && pFatalBlock[1] == 0x8B && pFatalBlock[2] == 0x96) {
+        DWORD oldProt = 0;
+        if (VirtualProtect(pFatalBlock, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            pFatalBlock[0] = 0xE9;
+            *reinterpret_cast<int32_t*>(pFatalBlock + 1) = static_cast<int32_t>(0x0027e4f8 - 0x0027e596);
+            VirtualProtect(pFatalBlock, 5, oldProt, &oldProt);
+            FlushInstructionCache(GetCurrentProcess(), pFatalBlock, 5);
+            g_Re9GetBufferPatched = true;
+            Log("[HOOK] Redirected fatal GetBuffer error block (0x0027e591 -> 0x0027e4f8)!");
         }
     }
 }
@@ -583,7 +539,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v2.5 x64-Aligned GetBuffer Patch + Penta-HashMap");
+        Log("[HOOK] Installed v2.6 Fatal-GetBuffer-Jump Bypass + Penta-HashMap");
     }
     return hr;
 }
@@ -610,7 +566,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v2.5 (x64-Aligned GetBuffer Patch + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v2.6 (Fatal-GetBuffer-Jump Bypass + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
