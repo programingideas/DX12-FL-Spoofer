@@ -153,7 +153,10 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS1 && SUCCEEDED(hr)) {
         auto* pOpts1 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS1*>(pData);
-        pOpts1->WaveOps = FALSE; // Force RE Engine shared-memory fallback instead of Maxwell-hanging WaveOps!
+        pOpts1->WaveOps = TRUE;
+        if (pOpts1->WaveLaneCountMin < 32) pOpts1->WaveLaneCountMin = 32;
+        if (pOpts1->WaveLaneCountMax < 32) pOpts1->WaveLaneCountMax = 32;
+        Log("[CAP] D3D12_OPTIONS1 -> WaveOps=TRUE (32 lanes)");
     }
     else if (Feature == D3D12_FEATURE_D3D12_OPTIONS3 && SUCCEEDED(hr)) {
         auto* pOpts3 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(pData);
@@ -254,7 +257,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(vtable[12], &hooked_CreateCommandList, reinterpret_cast<void**>(&orig_CreateCommandList));
         MH_CreateHook(vtable[13], &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v0.4 RE9 + Jedi FL 11_0 Translation & WaveOps=FALSE Hooks");
+        Log("[HOOK] Installed v0.5 RE9 + Jedi FL 11_0 Translation & WaveOps=TRUE Hooks");
     }
     return hr;
 }
@@ -295,7 +298,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             }
         }
 
-        Log("=== SpooferDLL v0.4 (RE9 + Jedi FL 11_0 Translation) Attached ===");
+        Log("=== SpooferDLL v0.5 (RE9 + Jedi FL 11_0 Translation + WaveOps=TRUE) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
