@@ -54,6 +54,7 @@ PFN_D3D12CreateDevice orig_SlD3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
+PFN_QueryInterface orig_SwapChainQueryInterface = nullptr;
 PFN_CreateDXGIFactory1 orig_CreateDXGIFactory1 = nullptr;
 PFN_CreateDXGIFactory2 orig_CreateDXGIFactory2 = nullptr;
 PFN_CreateDXGIFactory2 orig_SlCreateDXGIFactory2 = nullptr;
@@ -117,6 +118,23 @@ void CheckDeviceAlive(const std::string& stage) {
         g_ReportedRemoval = true;
         Log("[BINGO] Device removed right after " + stage + " -> Reason=" + HexHr(reason));
     }
+}
+
+void* ResolveJmpThunk(void* pFn) {
+    if (!pFn) return nullptr;
+    uint8_t* p = static_cast<uint8_t*>(pFn);
+    for (int i = 0; i < 4; ++i) {
+        if (p[0] == 0xE9) {
+            int32_t rel = *reinterpret_cast<int32_t*>(p + 1);
+            p = p + 5 + rel;
+        } else if (p[0] == 0xFF && p[1] == 0x25) {
+            int32_t rel = *reinterpret_cast<int32_t*>(p + 2);
+            p = *reinterpret_cast<uint8_t**>(p + 6 + rel);
+        } else {
+            break;
+        }
+    }
+    return p;
 }
 void EnsureFallbackResources() {
     if (!g_MainDevice || !orig_CreateCommittedResource) return;
@@ -271,6 +289,16 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
     }
     return hr;
 }
+void HookSingleSwapChainVTable(IUnknown* pUnk, const char* label);
+
+HRESULT WINAPI hooked_SwapChainQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
+    HRESULT hr = orig_SwapChainQueryInterface(pThis, riid, ppv);
+    if (SUCCEEDED(hr) && ppv && *ppv) {
+        HookSingleSwapChainVTable(static_cast<IUnknown*>(*ppv), "SwapChainQI");
+    }
+    return hr;
+}
+
 HRESULT WINAPI hooked_GetBuffer(IDXGISwapChain* pSwap, UINT Buffer, REFIID riid, void** ppSurface) {
     HRESULT hr = orig_GetBuffer(pSwap, Buffer, riid, ppSurface);
     if (FAILED(hr)) {
@@ -300,12 +328,20 @@ HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UIN
 void HookSingleSwapChainVTable(IUnknown* pUnk, const char* label) {
     if (!pUnk) return;
     void** scVt = *reinterpret_cast<void***>(pUnk);
-    if (g_HookedSwapChainVts.insert(scVt[9]).second) {
-        MH_CreateHook(scVt[9],  &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
-        MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
-        MH_EnableHook(scVt[9]);
-        MH_EnableHook(scVt[13]);
-        Log(std::string("[HOOK] Hooked ") + label + " VTable GetBuffer & ResizeBuffers");
+    void* pQi  = ResolveJmpThunk(scVt[0]);
+    void* pGet = ResolveJmpThunk(scVt[9]);
+    void* pRes = ResolveJmpThunk(scVt[13]);
+
+    if (pGet && g_HookedSwapChainVts.insert(pGet).second) {
+        MH_STATUS s1 = MH_CreateHook(pGet, &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
+        if (s1 == MH_OK) MH_EnableHook(pGet);
+        Log(std::string("[HOOK] ") + label + " GetBuffer MH=" + std::to_string(s1));
+    }
+    if (pRes && g_HookedSwapChainVts.insert(pRes).second) {
+        if (MH_CreateHook(pRes, &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers)) == MH_OK) MH_EnableHook(pRes);
+    }
+    if (pQi && g_HookedSwapChainVts.insert(pQi).second) {
+        if (MH_CreateHook(pQi, &hooked_SwapChainQueryInterface, reinterpret_cast<void**>(&orig_SwapChainQueryInterface)) == MH_OK) MH_EnableHook(pQi);
     }
 }
 
@@ -313,7 +349,6 @@ void HookSwapChainInstance(IDXGISwapChain* pSwap) {
     if (!pSwap) return;
     HookSingleSwapChainVTable(pSwap, "IDXGISwapChain1");
 
-    // Also QueryInterface for IDXGISwapChain3 tear-off interface used by RE9!
     IDXGISwapChain3* pSwap3 = nullptr;
     if (SUCCEEDED(pSwap->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&pSwap3))) && pSwap3) {
         HookSingleSwapChainVTable(pSwap3, "IDXGISwapChain3");
@@ -348,11 +383,13 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
 void HookFactoryInstance(void* pFac) {
     if (!pFac) return;
     void** facVt = *reinterpret_cast<void***>(pFac);
-    if (g_HookedFactoryVts.insert(facVt[15]).second) {
-        MH_CreateHook(facVt[10], &hooked_CreateSwapChain, reinterpret_cast<void**>(&orig_CreateSwapChain));
-        MH_CreateHook(facVt[15], &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
-        MH_EnableHook(facVt[10]);
-        MH_EnableHook(facVt[15]);
+    void* pCreate1 = ResolveJmpThunk(facVt[10]);
+    void* pCreate2 = ResolveJmpThunk(facVt[15]);
+    if (pCreate2 && g_HookedFactoryVts.insert(pCreate2).second) {
+        MH_CreateHook(pCreate1, &hooked_CreateSwapChain, reinterpret_cast<void**>(&orig_CreateSwapChain));
+        MH_CreateHook(pCreate2, &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
+        MH_EnableHook(pCreate1);
+        MH_EnableHook(pCreate2);
     }
 }
 
@@ -503,8 +540,8 @@ HRESULT WINAPI hooked_CreateCommandQueue(ID3D12Device* pThis, const D3D12_COMMAN
     HRESULT hr = orig_CreateCommandQueue(pThis, pDesc, riid, ppQueue);
     if (SUCCEEDED(hr) && ppQueue && *ppQueue) {
         void** qVt = *reinterpret_cast<void***>(*ppQueue);
-        void* pExec = qVt[10];
-        if (g_HookedQueues.insert(pExec).second) {
+        void* pExec = ResolveJmpThunk(qVt[10]);
+        if (pExec && g_HookedQueues.insert(pExec).second) {
             MH_CreateHook(pExec, &hooked_ExecuteCommandLists, reinterpret_cast<void**>(&orig_ExecuteCommandLists));
             MH_EnableHook(pExec);
         }
@@ -579,7 +616,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v2.0 IDXGISwapChain3 Tear-Off + Penta-HashMap Suite");
+        Log("[HOOK] Installed v2.1 Thunk-Resolver SwapChain QI + Penta-HashMap Suite");
     }
     return hr;
 }
@@ -606,7 +643,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v2.0 (IDXGISwapChain3 Tear-Off + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v2.1 (Thunk-Resolver SwapChain QI + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
