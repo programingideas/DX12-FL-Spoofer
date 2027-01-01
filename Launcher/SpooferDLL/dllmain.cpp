@@ -5,6 +5,8 @@
 #include <string>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include <mutex>
 #include <cstdint>
 #include "MinHook.h"
@@ -36,6 +38,7 @@ typedef HRESULT(WINAPI* PFN_CreateComputePipelineState)(ID3D12Device*, const D3D
 typedef void(WINAPI* PFN_ExecuteCommandLists)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
 typedef HRESULT(WINAPI* PFN_CmdListClose)(ID3D12GraphicsCommandList*);
+typedef HRESULT(WINAPI* PFN_CmdListReset)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
 typedef void(WINAPI* PFN_SetPipelineState)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
 typedef void(WINAPI* PFN_DrawInstanced)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, UINT);
 typedef void(WINAPI* PFN_DrawIndexedInstanced)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
@@ -55,6 +58,7 @@ PFN_CreateComputePipelineState orig_CreateComputePipelineState = nullptr;
 PFN_ExecuteCommandLists orig_ExecuteCommandLists = nullptr;
 
 PFN_CmdListClose orig_CmdListClose = nullptr;
+PFN_CmdListReset orig_CmdListReset = nullptr;
 PFN_SetPipelineState orig_SetPipelineState = nullptr;
 PFN_DrawInstanced orig_DrawInstanced = nullptr;
 PFN_DrawIndexedInstanced orig_DrawIndexedInstanced = nullptr;
@@ -65,14 +69,13 @@ bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
 bool g_CommandListHooked = false;
-bool g_QueueHooked = false;
 bool g_ReportedRemoval = false;
-bool g_LoggedQi[11] = { false };
-uint64_t g_ExecCount = 0;
 std::wstring g_SpooferDir;
 
 std::mutex g_StateMutex;
 std::unordered_map<ID3D12GraphicsCommandList*, bool> g_CmdListHasNullPSO;
+std::unordered_set<ID3D12CommandList*> g_BrokenCmdLists;
+std::unordered_set<void*> g_HookedQueues;
 
 void Log(const std::string& msg) {
     std::ofstream logFile(g_SpooferDir + L"\\spoofer.log", std::ios::app);
@@ -146,17 +149,10 @@ int GetDeviceInterfaceIndex(const GUID& riid) {
 HRESULT WINAPI hooked_DeviceQueryInterface(IUnknown* pThis, REFIID riid, void** ppv) {
     HRESULT hr = orig_DeviceQueryInterface(pThis, riid, ppv);
     int idx = GetDeviceInterfaceIndex(riid);
-    if (idx > 0) {
-        if (!g_LoggedQi[idx]) {
-            g_LoggedQi[idx] = true;
-            Log("[QI] ID3D12Device" + std::to_string(idx) + " native hr=" + HexHr(hr));
-        }
-        // Only spoof ID3D12Device1..4; do NOT spoof Device5+ (Raytracing/MeshShaders) so RE9 skips RT!
-        if (FAILED(hr) && ppv && idx <= 4) {
-            pThis->AddRef();
-            *ppv = pThis;
-            return S_OK;
-        }
+    if (FAILED(hr) && ppv && idx > 0 && idx <= 4) {
+        pThis->AddRef();
+        *ppv = pThis;
+        return S_OK;
     }
     return hr;
 }
@@ -204,16 +200,41 @@ void InstallRealSystemDxgiHooks() {
 HRESULT WINAPI hooked_CmdListClose(ID3D12GraphicsCommandList* pCmdList) {
     HRESULT hr = orig_CmdListClose(pCmdList);
     if (FAILED(hr)) {
-        Log("[ERR] CommandList::Close() FAILED with hr=" + HexHr(hr));
+        std::lock_guard<std::mutex> lock(g_StateMutex);
+        g_BrokenCmdLists.insert(pCmdList);
+        Log("[GUARD] CommandList::Close() FAILED (" + HexHr(hr) + ") Type=" + std::to_string(pCmdList->GetType()) + " -> Marked broken!");
     }
     return hr;
 }
 
+HRESULT WINAPI hooked_CmdListReset(ID3D12GraphicsCommandList* pCmdList, ID3D12CommandAllocator* pAlloc, ID3D12PipelineState* pPSO) {
+    {
+        std::lock_guard<std::mutex> lock(g_StateMutex);
+        g_BrokenCmdLists.erase(pCmdList);
+        g_CmdListHasNullPSO[pCmdList] = false;
+    }
+    return orig_CmdListReset(pCmdList, pAlloc, pPSO);
+}
+
 void WINAPI hooked_ExecuteCommandLists(ID3D12CommandQueue* pQueue, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists) {
-    g_ExecCount++;
-    D3D12_COMMAND_QUEUE_DESC desc = pQueue->GetDesc();
-    orig_ExecuteCommandLists(pQueue, NumCommandLists, ppCommandLists);
-    CheckDeviceAlive("ExecuteCommandLists #" + std::to_string(g_ExecCount) + " (QueueType=" + std::to_string(desc.Type) + ", Count=" + std::to_string(NumCommandLists) + ")");
+    if (!ppCommandLists || NumCommandLists == 0) return;
+
+    std::vector<ID3D12CommandList*> validLists;
+    validLists.reserve(NumCommandLists);
+    {
+        std::lock_guard<std::mutex> lock(g_StateMutex);
+        for (UINT i = 0; i < NumCommandLists; ++i) {
+            if (ppCommandLists[i] && g_BrokenCmdLists.find(ppCommandLists[i]) == g_BrokenCmdLists.end()) {
+                validLists.push_back(ppCommandLists[i]);
+            } else {
+                Log("[GUARD] Dropped broken CommandList from ExecuteCommandLists!");
+            }
+        }
+    }
+
+    if (validLists.empty()) return;
+    orig_ExecuteCommandLists(pQueue, static_cast<UINT>(validLists.size()), validLists.data());
+    CheckDeviceAlive("ExecuteCommandLists");
 }
 
 void WINAPI hooked_SetPipelineState(ID3D12GraphicsCommandList* pCmdList, ID3D12PipelineState* pPSO) {
@@ -254,6 +275,7 @@ void InstallCommandListHooks(ID3D12GraphicsCommandList* pCmdList) {
     if (!pCmdList || g_CommandListHooked) return;
     void** vtable = *reinterpret_cast<void***>(pCmdList);
     if (MH_CreateHook(vtable[9],  &hooked_CmdListClose, reinterpret_cast<void**>(&orig_CmdListClose)) == MH_OK) MH_EnableHook(vtable[9]);
+    if (MH_CreateHook(vtable[10], &hooked_CmdListReset, reinterpret_cast<void**>(&orig_CmdListReset)) == MH_OK) MH_EnableHook(vtable[10]);
     if (MH_CreateHook(vtable[25], &hooked_SetPipelineState, reinterpret_cast<void**>(&orig_SetPipelineState)) == MH_OK) MH_EnableHook(vtable[25]);
     if (MH_CreateHook(vtable[12], &hooked_DrawInstanced, reinterpret_cast<void**>(&orig_DrawInstanced)) == MH_OK) MH_EnableHook(vtable[12]);
     if (MH_CreateHook(vtable[13], &hooked_DrawIndexedInstanced, reinterpret_cast<void**>(&orig_DrawIndexedInstanced)) == MH_OK) MH_EnableHook(vtable[13]);
@@ -289,17 +311,6 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
         if (pOpts1->WaveLaneCountMax < 32) pOpts1->WaveLaneCountMax = 32;
         hr = S_OK;
     }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS3 && SUCCEEDED(hr)) {
-        auto* pOpts3 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS3*>(pData);
-        pOpts3->CastingFullyTypedFormatSupported = TRUE;
-    }
-    else if (Feature == D3D12_FEATURE_D3D12_OPTIONS4 && SUCCEEDED(hr)) {
-        auto* pOpts4 = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS4*>(pData);
-        pOpts4->MSAA64KBAlignedTextureSupported = TRUE;
-        if (pOpts4->SharedResourceCompatibilityTier < D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1) {
-            pOpts4->SharedResourceCompatibilityTier = D3D12_SHARED_RESOURCE_COMPATIBILITY_TIER_1;
-        }
-    }
     else if (Feature == D3D12_FEATURE_ROOT_SIGNATURE && SUCCEEDED(hr)) {
         auto* pRS = static_cast<D3D12_FEATURE_DATA_ROOT_SIGNATURE*>(pData);
         if (pRS->HighestVersion < D3D_ROOT_SIGNATURE_VERSION_1_1) {
@@ -310,30 +321,23 @@ HRESULT WINAPI hooked_CheckFeatureSupport(ID3D12Device* pThis, D3D12_FEATURE Fea
 }
 
 HRESULT WINAPI hooked_CreateCommandQueue(ID3D12Device* pThis, const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppQueue) {
-    HRESULT hr = S_OK;
-    if (pDesc && pDesc->Type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        D3D12_COMMAND_QUEUE_DESC patchedDesc = *pDesc;
-        patchedDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        hr = orig_CreateCommandQueue(pThis, &patchedDesc, riid, ppQueue);
-    } else {
-        hr = orig_CreateCommandQueue(pThis, pDesc, riid, ppQueue);
-    }
-    if (SUCCEEDED(hr) && ppQueue && *ppQueue && !g_QueueHooked) {
-        g_QueueHooked = true;
+    HRESULT hr = orig_CreateCommandQueue(pThis, pDesc, riid, ppQueue);
+    if (SUCCEEDED(hr) && ppQueue && *ppQueue) {
         void** qVt = *reinterpret_cast<void***>(*ppQueue);
-        MH_CreateHook(qVt[10], &hooked_ExecuteCommandLists, reinterpret_cast<void**>(&orig_ExecuteCommandLists));
-        MH_EnableHook(qVt[10]);
+        void* pExec = qVt[10];
+        if (g_HookedQueues.insert(pExec).second) {
+            MH_CreateHook(pExec, &hooked_ExecuteCommandLists, reinterpret_cast<void**>(&orig_ExecuteCommandLists));
+            MH_EnableHook(pExec);
+        }
     }
     return hr;
 }
 
 HRESULT WINAPI hooked_CreateCommandAllocator(ID3D12Device* pThis, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** ppAllocator) {
-    if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE) type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     return orig_CreateCommandAllocator(pThis, type, riid, ppAllocator);
 }
 
 HRESULT WINAPI hooked_CreateCommandList(ID3D12Device* pThis, UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* pAlloc, ID3D12PipelineState* pInitState, REFIID riid, void** ppList) {
-    if (type == D3D12_COMMAND_LIST_TYPE_COMPUTE) type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     HRESULT hr = orig_CreateCommandList(pThis, nodeMask, type, pAlloc, pInitState, riid, ppList);
     if (SUCCEEDED(hr) && ppList && *ppList && !g_CommandListHooked) {
         InstallCommandListHooks(static_cast<ID3D12GraphicsCommandList*>(*ppList));
@@ -347,7 +351,6 @@ HRESULT WINAPI hooked_CreateGraphicsPipelineState(ID3D12Device* pThis, const D3D
         D3D12_GRAPHICS_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateGraphicsPipelineState(pThis, &fallbackDesc, riid, ppPSO);
-        if (FAILED(hr)) Log("[ERR] Graphics PSO failed (" + HexHr(hr) + ")");
     }
     return hr;
 }
@@ -358,7 +361,6 @@ HRESULT WINAPI hooked_CreateComputePipelineState(ID3D12Device* pThis, const D3D1
         D3D12_COMPUTE_PIPELINE_STATE_DESC fallbackDesc = *pDesc;
         fallbackDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
         hr = orig_CreateComputePipelineState(pThis, &fallbackDesc, riid, ppPSO);
-        if (FAILED(hr)) Log("[ERR] Compute PSO failed (" + HexHr(hr) + ")");
     }
     return hr;
 }
@@ -394,7 +396,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 12), &hooked_CreateCommandList, reinterpret_cast<void**>(&orig_CreateCommandList));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v0.9 Device1..4 Filter + CmdList Close/Exec Tracer");
+        Log("[HOOK] Installed v1.0 Broken-CmdList Dropper & FL 11_0 Translation");
     }
     return hr;
 }
@@ -421,7 +423,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v0.9 (Device1..4 Filter + CmdList Tracer) Attached ===");
+        Log("=== SpooferDLL v1.0 (Broken-CmdList Dropper + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
@@ -436,5 +438,3 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
     }
     return TRUE;
 }
-
-
