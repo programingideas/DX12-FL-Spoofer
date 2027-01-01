@@ -72,6 +72,7 @@ PFN_Dispatch orig_Dispatch = nullptr;
 
 ID3D12Device* g_MainDevice = nullptr;
 ID3D12Resource* g_FallbackGpuBuffer = nullptr;
+ID3D12Resource* g_FallbackRenderTarget = nullptr;
 D3D12_GPU_VIRTUAL_ADDRESS g_FallbackGpuVA = 0;
 
 bool g_DeviceVTableHooked = false;
@@ -82,6 +83,7 @@ bool g_CommandListHooked = false;
 bool g_ReportedRemoval = false;
 uint64_t g_DroppedCount = 0;
 uint64_t g_NullGpuVaFixes = 0;
+uint64_t g_HashBypassCount = 0;
 std::wstring g_SpooferDir;
 
 std::mutex g_StateMutex;
@@ -110,28 +112,49 @@ void CheckDeviceAlive(const std::string& stage) {
         Log("[BINGO] Device removed right after " + stage + " -> Reason=" + HexHr(reason));
     }
 }
-void EnsureFallbackGpuBuffer() {
-    if (g_FallbackGpuVA != 0 || !g_MainDevice || !orig_CreateCommittedResource) return;
+void EnsureFallbackResources() {
+    if (!g_MainDevice || !orig_CreateCommittedResource) return;
 
-    D3D12_HEAP_PROPERTIES heapProps = {};
-    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (g_FallbackGpuVA == 0) {
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-    D3D12_RESOURCE_DESC resDesc = {};
-    resDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    resDesc.Width = 16ULL * 1024ULL * 1024ULL;
-    resDesc.Height = 1;
-    resDesc.DepthOrArraySize = 1;
-    resDesc.MipLevels = 1;
-    resDesc.Format = DXGI_FORMAT_UNKNOWN;
-    resDesc.SampleDesc.Count = 1;
-    resDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    resDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_RESOURCE_DESC resDesc = {};
+        resDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        resDesc.Width = 16ULL * 1024ULL * 1024ULL;
+        resDesc.Height = 1;
+        resDesc.DepthOrArraySize = 1;
+        resDesc.MipLevels = 1;
+        resDesc.Format = DXGI_FORMAT_UNKNOWN;
+        resDesc.SampleDesc.Count = 1;
+        resDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        resDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-    HRESULT hr = orig_CreateCommittedResource(g_MainDevice, &heapProps, D3D12_HEAP_FLAG_NONE, &resDesc,
-        D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_FallbackGpuBuffer));
-    if (SUCCEEDED(hr) && g_FallbackGpuBuffer) {
-        g_FallbackGpuVA = g_FallbackGpuBuffer->GetGPUVirtualAddress();
-        Log("[INIT] Allocated 16MB Fallback GPU Buffer at VA=" + HexHr(static_cast<HRESULT>(g_FallbackGpuVA)));
+        HRESULT hr = orig_CreateCommittedResource(g_MainDevice, &heapProps, D3D12_HEAP_FLAG_NONE, &resDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_FallbackGpuBuffer));
+        if (SUCCEEDED(hr) && g_FallbackGpuBuffer) {
+            g_FallbackGpuVA = g_FallbackGpuBuffer->GetGPUVirtualAddress();
+            Log("[INIT] Allocated 16MB Fallback GPU Buffer at VA=" + HexHr(static_cast<HRESULT>(g_FallbackGpuVA)));
+        }
+    }
+
+    if (!g_FallbackRenderTarget) {
+        D3D12_HEAP_PROPERTIES heapProps = {};
+        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+        D3D12_RESOURCE_DESC rtDesc = {};
+        rtDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rtDesc.Width = 1920;
+        rtDesc.Height = 1080;
+        rtDesc.DepthOrArraySize = 1;
+        rtDesc.MipLevels = 1;
+        rtDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        rtDesc.SampleDesc.Count = 1;
+        rtDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rtDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        orig_CreateCommittedResource(g_MainDevice, &heapProps, D3D12_HEAP_FLAG_NONE, &rtDesc,
+            D3D12_RESOURCE_STATE_PRESENT, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_FallbackRenderTarget));
     }
 }
 
@@ -170,21 +193,21 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (code == 0xC0000005 && ctx->Rax == 0 && offset == 0x056deb3d) {
         if (ctx->R15) *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
         ctx->Rip += 0x5B;
-        Log("[GUARD] Bypassed inlined null HashMap lookup #2 (0x056deb3d)");
+        if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #2 (0x056deb3d)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Fix 4: RE9 inlined uninitialized shader HashMap lookup #3 -> set R11=0 and continue at +0x0561b165
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x0561b267) {
         ctx->R11 = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x0561b165;
-        Log("[GUARD] Bypassed inlined null HashMap lookup #3 (0x0561b267)");
+        if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #3 (0x0561b267)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Fix 5: RE9 inlined uninitialized shader HashMap lookup #4 -> set R10=0 and continue at +0x056ca38c
     if (code == 0xC0000005 && ctx->Rdx == 0 && offset == 0x056ca5d8) {
         ctx->R10 = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x056ca38c;
-        Log("[GUARD] Bypassed inlined null HashMap lookup #4 (0x056ca5d8)");
+        if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #4 (0x056ca5d8)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Fix 6: RE9 inlined uninitialized shader HashMap lookup #5 -> jump to [r15] null check (+0x0a4c7522)
@@ -192,7 +215,7 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
         ctx->R15 = ctx->Rsp + 0x20;
         *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x0a4c7522;
-        Log("[GUARD] Bypassed inlined null HashMap lookup #5 (0x0a4c7416)");
+        if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #5 (0x0a4c7416)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
@@ -250,8 +273,16 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
 }
 HRESULT WINAPI hooked_GetBuffer(IDXGISwapChain* pSwap, UINT Buffer, REFIID riid, void** ppSurface) {
     HRESULT hr = orig_GetBuffer(pSwap, Buffer, riid, ppSurface);
-    if (FAILED(hr)) {
-        hr = orig_GetBuffer(pSwap, 0, riid, ppSurface);
+    if (FAILED(hr) && Buffer != 0) hr = orig_GetBuffer(pSwap, 0, riid, ppSurface);
+    if (FAILED(hr) && Buffer != 1) hr = orig_GetBuffer(pSwap, 1, riid, ppSurface);
+    if (FAILED(hr) && ppSurface) {
+        EnsureFallbackResources();
+        if (g_FallbackRenderTarget) {
+            g_FallbackRenderTarget->AddRef();
+            *ppSurface = g_FallbackRenderTarget;
+            Log("[DXGI] GetBuffer(Buf=" + std::to_string(Buffer) + ") failed (" + HexHr(hr) + ") -> Supplied Fallback RT!");
+            return S_OK;
+        }
     }
     return hr;
 }
@@ -265,7 +296,7 @@ HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UIN
 
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
-    EnsureFallbackGpuBuffer();
+    EnsureFallbackResources();
     HRESULT hr = E_FAIL;
     if (pDesc) {
         DXGI_SWAP_CHAIN_DESC1 safeDesc = *pDesc;
@@ -311,7 +342,7 @@ HRESULT WINAPI hooked_CmdListClose(ID3D12GraphicsCommandList* pCmdList) {
         std::lock_guard<std::mutex> lock(g_StateMutex);
         g_BrokenCmdLists.insert(pCmdList);
         g_DroppedCount++;
-        if (g_DroppedCount <= 20 || (g_DroppedCount % 200 == 0)) {
+        if (g_DroppedCount <= 10 || (g_DroppedCount % 500 == 0)) {
             Log("[GUARD] Masked CommandList::Close() failure (" + HexHr(hr) + ") -> Returning S_OK (#" + std::to_string(g_DroppedCount) + ")");
         }
         return S_OK;
@@ -512,7 +543,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v1.7 Penta-HashMap Bypass + Fallback GPU-VA");
+        Log("[HOOK] Installed v1.8 Fallback-RT GetBuffer + Penta-HashMap Suite");
     }
     return hr;
 }
@@ -539,7 +570,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v1.7 (Penta-HashMap Bypass + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v1.8 (Fallback-RT GetBuffer + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
