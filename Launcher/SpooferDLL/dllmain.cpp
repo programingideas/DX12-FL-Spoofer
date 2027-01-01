@@ -163,13 +163,16 @@ void WINAPI hooked_Re9ReportD3DError(HRESULT hr, void* pObj, int category, const
     g_SuppressedD3DErrors++;
     if (g_SuppressedD3DErrors <= 25) {
         std::string safeMsg = "unknown";
-        if (msg && !IsBadStringPtrA(msg, 256)) {
-            safeMsg = msg;
+        if (msg && !IsBadStringPtrW(reinterpret_cast<LPCWSTR>(msg), 128)) {
+            const wchar_t* wmsg = reinterpret_cast<const wchar_t*>(msg);
+            safeMsg.clear();
+            for (int i = 0; i < 128 && wmsg[i] != L'\0'; ++i) {
+                safeMsg.push_back(static_cast<char>(wmsg[i] & 0x7F));
+            }
         }
         Log("[RE9_D3D_ERR] Suppressed Fatal D3D Error #" + std::to_string(g_SuppressedD3DErrors) +
             " hr=" + HexHr(hr) + " cat=" + std::to_string(category) + " msg=\"" + safeMsg + "\"");
     }
-    // Return cleanly so RE9 continues instead of crashing!
 }
 
 void InstallRe9ErrorSuppressor() {
@@ -206,40 +209,53 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
+    // Fix 1: RE9 uninitialized shader HashMap lookup #1 -> return NULL safely
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
         ctx->Rax = 0;
         ctx->Rip += 29;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // Fix 2: RE9 null ID3D12Resource* GetGPUVirtualAddress() -> return valid 16MB scratch GPU VA
     if (code == 0xC0000005 && ctx->Rbx == 0 && offset == 0x0a4e0025) {
         ctx->Rax = g_FallbackGpuVA;
         ctx->Rip += 9;
         g_NullGpuVaFixes++;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // Fix 3: RE9 inlined uninitialized shader HashMap lookup #2 -> jump to [r15] null check (+0x5B)
     if (code == 0xC0000005 && ctx->Rax == 0 && offset == 0x056deb3d) {
         if (ctx->R15) *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
         ctx->Rip += 0x5B;
         if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #2 (0x056deb3d)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // Fix 4: RE9 inlined uninitialized shader HashMap lookup #3 -> set R11=0 and continue at +0x0561b165
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x0561b267) {
         ctx->R11 = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x0561b165;
         if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #3 (0x0561b267)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // Fix 5: RE9 inlined uninitialized shader HashMap lookup #4 -> set R10=0 and continue at +0x056ca38c
     if (code == 0xC0000005 && ctx->Rdx == 0 && offset == 0x056ca5d8) {
         ctx->R10 = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x056ca38c;
         if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #4 (0x056ca5d8)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // Fix 6: RE9 inlined uninitialized shader HashMap lookup #5 -> jump to [r15] null check (+0x0a4c7522)
     if (code == 0xC0000005 && ctx->Rax == 0 && offset == 0x0a4c7416) {
         ctx->R15 = ctx->Rsp + 0x20;
         *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x0a4c7522;
         if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #5 (0x0a4c7416)");
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Fix 7: RE9 null R10->AddRef() when SwapChain backbuffer is null (+0x053c8e73 -> +0x053c8e81)
+    if (code == 0xC0000005 && ctx->R10 == 0 && offset == 0x053c8e73) {
+        *reinterpret_cast<uint64_t*>(ctx->Rsp + 0x58) = 0;
+        ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x053c8e81;
+        Log("[GUARD] Bypassed null backbuffer AddRef at 0x053c8e73");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
@@ -549,7 +565,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v2.7 Central Fatal-D3D-Error Suppressor + Penta-HashMap");
+        Log("[HOOK] Installed v2.8 Null-Backbuffer AddRef Bypass + D3D Error Suppressor");
     }
     return hr;
 }
@@ -576,7 +592,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v2.7 (Central Fatal-D3D-Error Suppressor + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v2.8 (Null-Backbuffer AddRef Bypass + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
