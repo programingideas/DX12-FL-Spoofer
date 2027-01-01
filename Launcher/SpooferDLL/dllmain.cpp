@@ -118,7 +118,7 @@ void EnsureFallbackGpuBuffer() {
 
     D3D12_RESOURCE_DESC resDesc = {};
     resDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    resDesc.Width = 16ULL * 1024ULL * 1024ULL; // 16 MB scratch GPU buffer
+    resDesc.Width = 16ULL * 1024ULL * 1024ULL;
     resDesc.Height = 1;
     resDesc.DepthOrArraySize = 1;
     resDesc.MipLevels = 1;
@@ -131,7 +131,7 @@ void EnsureFallbackGpuBuffer() {
         D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_FallbackGpuBuffer));
     if (SUCCEEDED(hr) && g_FallbackGpuBuffer) {
         g_FallbackGpuVA = g_FallbackGpuBuffer->GetGPUVirtualAddress();
-        Log("[INIT] Allocated 16MB Fallback GPU Buffer at VA=0x" + HexHr(static_cast<HRESULT>(g_FallbackGpuVA)));
+        Log("[INIT] Allocated 16MB Fallback GPU Buffer at VA=" + HexHr(static_cast<HRESULT>(g_FallbackGpuVA)));
     }
 }
 
@@ -153,7 +153,7 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
-    // Fix 1: RE9 uninitialized shader HashMap lookup -> return NULL safely
+    // Fix 1: RE9 uninitialized shader HashMap lookup #1 -> return NULL safely
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
         ctx->Rax = 0;
         ctx->Rip += 29;
@@ -164,10 +164,21 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
         ctx->Rax = g_FallbackGpuVA;
         ctx->Rip += 9;
         g_NullGpuVaFixes++;
-        if (g_NullGpuVaFixes <= 10 || (g_NullGpuVaFixes % 250 == 0)) {
-            Log("[GUARD] Supplied Fallback GPU VA for null ID3D12Resource (#" + std::to_string(g_NullGpuVaFixes) + ")");
-        }
         return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Fix 3: RE9 inlined uninitialized shader HashMap lookup #2 -> jump to [r15] null check (+0x5B)
+    if (code == 0xC0000005 && ctx->Rax == 0 && offset == 0x056deb3d) {
+        if (ctx->R15) *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
+        ctx->Rip += 0x5B;
+        Log("[GUARD] Bypassed inlined null HashMap lookup #2 (0x056deb3d)");
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    if (code == 0xC0000005) {
+        std::ostringstream oss;
+        oss << "[UNHANDLED_AV] " << modStr << " + 0x" << std::hex << offset
+            << " | RAX=0x" << ctx->Rax << " RBX=0x" << ctx->Rbx << " RCX=0x" << ctx->Rcx << " RDX=0x" << ctx->Rdx;
+        Log(oss.str());
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -444,12 +455,7 @@ HRESULT WINAPI hooked_CreateComputePipelineState(ID3D12Device* pThis, const D3D1
 
 HRESULT WINAPI hooked_CreateCommittedResource(ID3D12Device* pThis, const D3D12_HEAP_PROPERTIES* pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
     const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE* pClear, REFIID riid, void** ppRes) {
-    HRESULT hr = orig_CreateCommittedResource(pThis, pHeapProps, HeapFlags, pDesc, InitialState, pClear, riid, ppRes);
-    if (FAILED(hr) && pDesc) {
-        Log("[ERR] CreateCommittedResource failed! Dim=" + std::to_string(pDesc->Dimension) +
-            " Fmt=" + std::to_string(pDesc->Format) + " Flags=" + HexHr(pDesc->Flags) + " hr=" + HexHr(hr));
-    }
-    return hr;
+    return orig_CreateCommittedResource(pThis, pHeapProps, HeapFlags, pDesc, InitialState, pClear, riid, ppRes);
 }
 
 D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
@@ -484,7 +490,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v1.3 16MB Fallback GPU-VA + SwapChain/CmdList Suite");
+        Log("[HOOK] Installed v1.4 Inlined-HashMap #2 Bypass + Fallback GPU-VA");
     }
     return hr;
 }
@@ -511,7 +517,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v1.3 (Fallback GPU-VA + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v1.4 (Inlined-HashMap #2 Bypass + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
