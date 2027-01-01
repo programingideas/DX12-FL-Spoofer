@@ -30,7 +30,6 @@ typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, v
 typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
-typedef HRESULT(WINAPI* PFN_GetBuffer)(IDXGISwapChain*, UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 typedef HRESULT(WINAPI* PFN_CreateCommandQueue)(ID3D12Device*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateCommandAllocator)(ID3D12Device*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
@@ -78,6 +77,7 @@ bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
 bool g_CommandListHooked = false;
+bool g_Re9GetBufferPatched = false;
 bool g_ReportedRemoval = false;
 uint64_t g_DroppedCount = 0;
 uint64_t g_NullGpuVaFixes = 0;
@@ -88,7 +88,6 @@ std::mutex g_StateMutex;
 std::unordered_map<ID3D12GraphicsCommandList*, bool> g_CmdListHasNullPSO;
 std::unordered_set<ID3D12CommandList*> g_BrokenCmdLists;
 std::unordered_set<void*> g_HookedQueues;
-std::unordered_map<void**, PFN_GetBuffer> g_OrigGetBufferByVt;
 
 void Log(const std::string& msg) {
     std::ofstream logFile(g_SpooferDir + L"\\spoofer.log", std::ios::app);
@@ -154,6 +153,69 @@ void EnsureFallbackResources() {
 
         orig_CreateCommittedResource(g_MainDevice, &heapProps, D3D12_HEAP_FLAG_NONE, &rtDesc,
             D3D12_RESOURCE_STATE_PRESENT, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_FallbackRenderTarget));
+    }
+}
+
+HRESULT WINAPI SafeRe9GetBuffer(IDXGISwapChain* pSwap, UINT Buffer, REFIID riid, void** ppSurface) {
+    HRESULT hr = E_INVALIDARG;
+    if (pSwap) {
+        hr = pSwap->GetBuffer(Buffer, riid, ppSurface);
+        if (FAILED(hr) && Buffer != 0) hr = pSwap->GetBuffer(0, riid, ppSurface);
+        if (FAILED(hr) && Buffer != 1) hr = pSwap->GetBuffer(1, riid, ppSurface);
+    }
+    if (FAILED(hr) && ppSurface) {
+        EnsureFallbackResources();
+        if (g_FallbackRenderTarget) {
+            g_FallbackRenderTarget->AddRef();
+            *ppSurface = g_FallbackRenderTarget;
+            Log("[DXGI] Re9 GetBuffer(Buf=" + std::to_string(Buffer) + ") failed (" + HexHr(hr) + ") -> Supplied 1920x1080 Fallback RT!");
+            return S_OK;
+        }
+    }
+    return hr;
+}
+
+void InstallRe9GetBufferPatch() {
+    if (g_Re9GetBufferPatched) return;
+    HMODULE hRe9 = GetModuleHandleW(L"re9.exe");
+    if (!hRe9) hRe9 = GetModuleHandleW(nullptr);
+    if (!hRe9) return;
+
+    uint8_t* pSite = reinterpret_cast<uint8_t*>(hRe9) + 0x0027e4b0;
+    // Verify exact bytes: FF 50 48 85 C0 0F 88 D6 00 00 00 (11 bytes)
+    if (pSite[0] == 0xFF && pSite[1] == 0x50 && pSite[2] == 0x48 && pSite[3] == 0x85 && pSite[4] == 0xC0) {
+        // Allocate an executable relay stub near re9.exe so a 5-byte E9 JMP fits cleanly!
+        uint8_t* pStub = nullptr;
+        uintptr_t baseAddr = reinterpret_cast<uintptr_t>(pSite);
+        for (uintptr_t offset = 0x10000; offset < 0x70000000; offset += 0x10000) {
+            pStub = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(baseAddr - offset), 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            if (pStub) break;
+        }
+        if (pStub) {
+            // Stub:
+            // FF 15 02 00 00 00       call qword ptr [rip+2]  (&SafeRe9GetBuffer)
+            // EB 08                   jmp +8 (over 8-byte pointer)
+            // <8-byte addr of SafeRe9GetBuffer>
+            // 85 C0                   test eax, eax
+            // E9 <rel32 back to pSite + 5>
+            pStub[0] = 0xFF; pStub[1] = 0x15; pStub[2] = 0x02; pStub[3] = 0x00; pStub[4] = 0x00; pStub[5] = 0x00;
+            pStub[6] = 0xEB; pStub[7] = 0x08;
+            *reinterpret_cast<void**>(pStub + 8) = reinterpret_cast<void*>(&SafeRe9GetBuffer);
+            pStub[16] = 0x85; pStub[17] = 0xC0;
+            pStub[18] = 0xE9;
+            int32_t backRel = static_cast<int32_t>((pSite + 5) - (pStub + 23));
+            *reinterpret_cast<int32_t*>(pStub + 19) = backRel;
+
+            DWORD oldProt = 0;
+            if (VirtualProtect(pSite, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                pSite[0] = 0xE9;
+                *reinterpret_cast<int32_t*>(pSite + 1) = static_cast<int32_t>(pStub - (pSite + 5));
+                VirtualProtect(pSite, 5, oldProt, &oldProt);
+                FlushInstructionCache(GetCurrentProcess(), pSite, 5);
+                g_Re9GetBufferPatched = true;
+                Log("[HOOK] Installed direct inline patch at re9.exe + 0x0027e4b0 (GetBuffer)!");
+            }
+        }
     }
 }
 
@@ -264,34 +326,6 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
     }
     return hr;
 }
-HRESULT WINAPI hooked_GetBuffer(IDXGISwapChain* pSwap, UINT Buffer, REFIID riid, void** ppSurface) {
-    void** vt = *reinterpret_cast<void***>(pSwap);
-    PFN_GetBuffer origFn = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_StateMutex);
-        auto it = g_OrigGetBufferByVt.find(vt);
-        if (it != g_OrigGetBufferByVt.end()) origFn = it->second;
-    }
-
-    HRESULT hr = E_INVALIDARG;
-    if (origFn) {
-        hr = origFn(pSwap, Buffer, riid, ppSurface);
-        if (FAILED(hr) && Buffer != 0) hr = origFn(pSwap, 0, riid, ppSurface);
-        if (FAILED(hr) && Buffer != 1) hr = origFn(pSwap, 1, riid, ppSurface);
-    }
-
-    if (FAILED(hr) && ppSurface) {
-        EnsureFallbackResources();
-        if (g_FallbackRenderTarget) {
-            g_FallbackRenderTarget->AddRef();
-            *ppSurface = g_FallbackRenderTarget;
-            Log("[DXGI] GetBuffer(Buf=" + std::to_string(Buffer) + ") intercepted (" + HexHr(hr) + ") -> Supplied Fallback RT!");
-            return S_OK;
-        }
-    }
-    return hr;
-}
-
 HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) {
     UINT safeFlags = SwapChainFlags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     HRESULT hr = orig_ResizeBuffers(pSwap, BufferCount, Width, Height, NewFormat, safeFlags);
@@ -299,24 +333,10 @@ HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UIN
     return hr;
 }
 
-void PatchSwapChainGetBufferVTable(IUnknown* pUnk, const char* label) {
-    if (!pUnk) return;
-    void** scVt = *reinterpret_cast<void***>(pUnk);
-    std::lock_guard<std::mutex> lock(g_StateMutex);
-    if (scVt[9] != reinterpret_cast<void*>(&hooked_GetBuffer)) {
-        g_OrigGetBufferByVt[scVt] = reinterpret_cast<PFN_GetBuffer>(scVt[9]);
-        DWORD oldProt = 0;
-        if (VirtualProtect(&scVt[9], sizeof(void*), PAGE_READWRITE, &oldProt)) {
-            scVt[9] = reinterpret_cast<void*>(&hooked_GetBuffer);
-            VirtualProtect(&scVt[9], sizeof(void*), oldProt, &oldProt);
-            Log(std::string("[HOOK] Patched ") + label + " VTable[9] GetBuffer directly!");
-        }
-    }
-}
-
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
     EnsureFallbackResources();
+    InstallRe9GetBufferPatch();
     HRESULT hr = E_FAIL;
     if (pDesc) {
         DXGI_SWAP_CHAIN_DESC1 safeDesc = *pDesc;
@@ -327,19 +347,10 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
         hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
     }
 
-    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
-        PatchSwapChainGetBufferVTable(*ppSwapChain, "IDXGISwapChain1");
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !orig_ResizeBuffers) {
         void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
-        if (!orig_ResizeBuffers) {
-            MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
-            MH_EnableHook(scVt[13]);
-        }
-
-        IDXGISwapChain3* pSwap3 = nullptr;
-        if (SUCCEEDED((*ppSwapChain)->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&pSwap3))) && pSwap3) {
-            PatchSwapChainGetBufferVTable(pSwap3, "IDXGISwapChain3");
-            pSwap3->Release();
-        }
+        MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
+        MH_EnableHook(scVt[13]);
     }
     return hr;
 }
@@ -569,7 +580,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v2.3 Direct-VTable SwapChain3 Patch + Penta-HashMap Suite");
+        Log("[HOOK] Installed v2.4 Direct re9.exe+0x27e4b0 Inline Patch + Penta-HashMap");
     }
     return hr;
 }
@@ -596,7 +607,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v2.3 (Direct-VTable SwapChain3 Patch + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v2.4 (Inline GetBuffer Patch + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
