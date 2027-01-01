@@ -28,7 +28,9 @@ static const GUID kIID_ID3D12Device10 = { 0x517f8718, 0xaa66, 0x49f9, { 0xb0, 0x
 typedef HRESULT(WINAPI* PFN_D3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CheckFeatureSupport)(ID3D12Device*, D3D12_FEATURE, void*, UINT);
 typedef HRESULT(WINAPI* PFN_QueryInterface)(IUnknown*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateDXGIFactory1)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateDXGIFactory2)(UINT, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateSwapChain)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 typedef HRESULT(WINAPI* PFN_CreateSwapChainForHwnd)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 typedef HRESULT(WINAPI* PFN_GetBuffer)(IDXGISwapChain*, UINT, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_ResizeBuffers)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
@@ -52,6 +54,10 @@ PFN_D3D12CreateDevice orig_SlD3D12CreateDevice = nullptr;
 PFN_CheckFeatureSupport orig_CheckFeatureSupport = nullptr;
 PFN_QueryInterface orig_DeviceQueryInterface = nullptr;
 PFN_QueryInterface orig_SlDeviceQueryInterface = nullptr;
+PFN_CreateDXGIFactory1 orig_CreateDXGIFactory1 = nullptr;
+PFN_CreateDXGIFactory2 orig_CreateDXGIFactory2 = nullptr;
+PFN_CreateDXGIFactory2 orig_SlCreateDXGIFactory2 = nullptr;
+PFN_CreateSwapChain orig_CreateSwapChain = nullptr;
 PFN_CreateSwapChainForHwnd orig_CreateSwapChainForHwnd = nullptr;
 PFN_GetBuffer orig_GetBuffer = nullptr;
 PFN_ResizeBuffers orig_ResizeBuffers = nullptr;
@@ -77,8 +83,6 @@ D3D12_GPU_VIRTUAL_ADDRESS g_FallbackGpuVA = 0;
 
 bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
-bool g_DxgiHooked = false;
-bool g_SwapChainHooked = false;
 bool g_CommandListHooked = false;
 bool g_ReportedRemoval = false;
 uint64_t g_DroppedCount = 0;
@@ -90,6 +94,8 @@ std::mutex g_StateMutex;
 std::unordered_map<ID3D12GraphicsCommandList*, bool> g_CmdListHasNullPSO;
 std::unordered_set<ID3D12CommandList*> g_BrokenCmdLists;
 std::unordered_set<void*> g_HookedQueues;
+std::unordered_set<void*> g_HookedFactoryVts;
+std::unordered_set<void*> g_HookedSwapChainVts;
 
 void Log(const std::string& msg) {
     std::ofstream logFile(g_SpooferDir + L"\\spoofer.log", std::ios::app);
@@ -176,41 +182,35 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
-    // Fix 1: RE9 uninitialized shader HashMap lookup #1 -> return NULL safely
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
         ctx->Rax = 0;
         ctx->Rip += 29;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    // Fix 2: RE9 null ID3D12Resource* GetGPUVirtualAddress() -> return valid 16MB scratch GPU VA
     if (code == 0xC0000005 && ctx->Rbx == 0 && offset == 0x0a4e0025) {
         ctx->Rax = g_FallbackGpuVA;
         ctx->Rip += 9;
         g_NullGpuVaFixes++;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    // Fix 3: RE9 inlined uninitialized shader HashMap lookup #2 -> jump to [r15] null check (+0x5B)
     if (code == 0xC0000005 && ctx->Rax == 0 && offset == 0x056deb3d) {
         if (ctx->R15) *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
         ctx->Rip += 0x5B;
         if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #2 (0x056deb3d)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    // Fix 4: RE9 inlined uninitialized shader HashMap lookup #3 -> set R11=0 and continue at +0x0561b165
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x0561b267) {
         ctx->R11 = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x0561b165;
         if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #3 (0x0561b267)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    // Fix 5: RE9 inlined uninitialized shader HashMap lookup #4 -> set R10=0 and continue at +0x056ca38c
     if (code == 0xC0000005 && ctx->Rdx == 0 && offset == 0x056ca5d8) {
         ctx->R10 = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x056ca38c;
         if (++g_HashBypassCount <= 6) Log("[GUARD] Bypassed null HashMap #4 (0x056ca5d8)");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    // Fix 6: RE9 inlined uninitialized shader HashMap lookup #5 -> jump to [r15] null check (+0x0a4c7522)
     if (code == 0xC0000005 && ctx->Rax == 0 && offset == 0x0a4c7416) {
         ctx->R15 = ctx->Rsp + 0x20;
         *reinterpret_cast<uint64_t*>(ctx->R15) = 0;
@@ -273,15 +273,18 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
 }
 HRESULT WINAPI hooked_GetBuffer(IDXGISwapChain* pSwap, UINT Buffer, REFIID riid, void** ppSurface) {
     HRESULT hr = orig_GetBuffer(pSwap, Buffer, riid, ppSurface);
-    if (FAILED(hr) && Buffer != 0) hr = orig_GetBuffer(pSwap, 0, riid, ppSurface);
-    if (FAILED(hr) && Buffer != 1) hr = orig_GetBuffer(pSwap, 1, riid, ppSurface);
-    if (FAILED(hr) && ppSurface) {
-        EnsureFallbackResources();
-        if (g_FallbackRenderTarget) {
-            g_FallbackRenderTarget->AddRef();
-            *ppSurface = g_FallbackRenderTarget;
-            Log("[DXGI] GetBuffer(Buf=" + std::to_string(Buffer) + ") failed (" + HexHr(hr) + ") -> Supplied Fallback RT!");
-            return S_OK;
+    if (FAILED(hr)) {
+        Log("[DXGI] GetBuffer(Buf=" + std::to_string(Buffer) + ") failed (" + HexHr(hr) + ") -> Retrying!");
+        if (Buffer != 0) hr = orig_GetBuffer(pSwap, 0, riid, ppSurface);
+        if (FAILED(hr) && Buffer != 1) hr = orig_GetBuffer(pSwap, 1, riid, ppSurface);
+        if (FAILED(hr) && ppSurface) {
+            EnsureFallbackResources();
+            if (g_FallbackRenderTarget) {
+                g_FallbackRenderTarget->AddRef();
+                *ppSurface = g_FallbackRenderTarget;
+                Log("[DXGI] Supplied 1920x1080 Fallback RT for GetBuffer!");
+                return S_OK;
+            }
         }
     }
     return hr;
@@ -291,6 +294,26 @@ HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UIN
     UINT safeFlags = SwapChainFlags & ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     HRESULT hr = orig_ResizeBuffers(pSwap, BufferCount, Width, Height, NewFormat, safeFlags);
     Log("[DXGI] ResizeBuffers(Count=" + std::to_string(BufferCount) + ", Fmt=" + std::to_string(NewFormat) + ") -> " + HexHr(hr));
+    return hr;
+}
+
+void HookSwapChainInstance(IDXGISwapChain* pSwap) {
+    if (!pSwap) return;
+    void** scVt = *reinterpret_cast<void***>(pSwap);
+    if (g_HookedSwapChainVts.insert(scVt[9]).second) {
+        MH_CreateHook(scVt[9],  &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
+        MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
+        MH_EnableHook(scVt[9]);
+        MH_EnableHook(scVt[13]);
+        Log("[HOOK] Hooked SwapChain VTable GetBuffer & ResizeBuffers");
+    }
+}
+
+HRESULT WINAPI hooked_CreateSwapChain(IDXGIFactory* pThis, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain) {
+    EnsureFallbackResources();
+    if (pDesc) pDesc->Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    HRESULT hr = orig_CreateSwapChain(pThis, pDevice, pDesc, ppSwapChain);
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) HookSwapChainInstance(*ppSwapChain);
     return hr;
 }
 
@@ -306,34 +329,37 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
     } else {
         hr = orig_CreateSwapChainForHwnd(pThis, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
     }
-
-    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainHooked) {
-        g_SwapChainHooked = true;
-        void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
-        MH_CreateHook(scVt[9],  &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
-        MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
-        MH_EnableHook(scVt[9]);
-        MH_EnableHook(scVt[13]);
-    }
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) HookSwapChainInstance(*ppSwapChain);
     return hr;
 }
 
-void InstallRealSystemDxgiHooks() {
-    if (g_DxgiHooked) return;
-    g_DxgiHooked = true;
-    wchar_t sysDir[MAX_PATH];
-    GetSystemDirectoryW(sysDir, MAX_PATH);
-    HMODULE hSysDxgi = LoadLibraryW((std::wstring(sysDir) + L"\\dxgi.dll").c_str());
-    if (!hSysDxgi) return;
-    auto fnCreateFac2 = reinterpret_cast<PFN_CreateDXGIFactory2>(GetProcAddress(hSysDxgi, "CreateDXGIFactory2"));
-    if (!fnCreateFac2) return;
-    IDXGIFactory2* pFac2 = nullptr;
-    if (SUCCEEDED(fnCreateFac2(0, __uuidof(IDXGIFactory2), reinterpret_cast<void**>(&pFac2))) && pFac2) {
-        void** facVt = *reinterpret_cast<void***>(pFac2);
-        MH_CreateHook(*(facVt + 15), &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
-        MH_EnableHook(*(facVt + 15));
-        pFac2->Release();
+void HookFactoryInstance(void* pFac) {
+    if (!pFac) return;
+    void** facVt = *reinterpret_cast<void***>(pFac);
+    if (g_HookedFactoryVts.insert(facVt[15]).second) {
+        MH_CreateHook(facVt[10], &hooked_CreateSwapChain, reinterpret_cast<void**>(&orig_CreateSwapChain));
+        MH_CreateHook(facVt[15], &hooked_CreateSwapChainForHwnd, reinterpret_cast<void**>(&orig_CreateSwapChainForHwnd));
+        MH_EnableHook(facVt[10]);
+        MH_EnableHook(facVt[15]);
     }
+}
+
+HRESULT WINAPI hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
+    HRESULT hr = orig_CreateDXGIFactory1(riid, ppFactory);
+    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryInstance(*ppFactory);
+    return hr;
+}
+
+HRESULT WINAPI hooked_CreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
+    HRESULT hr = orig_CreateDXGIFactory2(Flags, riid, ppFactory);
+    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryInstance(*ppFactory);
+    return hr;
+}
+
+HRESULT WINAPI hooked_SlCreateDXGIFactory2(UINT Flags, REFIID riid, void** ppFactory) {
+    HRESULT hr = orig_SlCreateDXGIFactory2(Flags, riid, ppFactory);
+    if (SUCCEEDED(hr) && ppFactory && *ppFactory) HookFactoryInstance(*ppFactory);
+    return hr;
 }
 
 HRESULT WINAPI hooked_CmdListClose(ID3D12GraphicsCommandList* pCmdList) {
@@ -519,8 +545,6 @@ D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
 }
 
 HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void** ppDevice) {
-    InstallRealSystemDxgiHooks();
-
     D3D_FEATURE_LEVEL actualLevel = MinimumFeatureLevel;
     D3D_FEATURE_LEVEL nativeMax = DetectNativeMaxFeatureLevel(pAdapter);
     if (MinimumFeatureLevel > nativeMax) actualLevel = nativeMax;
@@ -543,7 +567,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v1.8 Fallback-RT GetBuffer + Penta-HashMap Suite");
+        Log("[HOOK] Installed v1.9 All-Factory DXGI + Penta-HashMap Suite");
     }
     return hr;
 }
@@ -570,14 +594,20 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v1.8 (Fallback-RT GetBuffer + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v1.9 (All-Factory DXGI + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
             if (hD3D12) {
                 MH_CreateHook(GetProcAddress(hD3D12, "D3D12CreateDevice"), &hooked_D3D12CreateDevice, reinterpret_cast<void**>(&orig_D3D12CreateDevice));
             }
+            HMODULE hDxgi = LoadLibraryW(L"dxgi.dll");
+            if (hDxgi) {
+                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory1"), &hooked_CreateDXGIFactory1, reinterpret_cast<void**>(&orig_CreateDXGIFactory1));
+                MH_CreateHook(GetProcAddress(hDxgi, "CreateDXGIFactory2"), &hooked_CreateDXGIFactory2, reinterpret_cast<void**>(&orig_CreateDXGIFactory2));
+            }
             MH_CreateHookApi(L"sl.interposer.dll", "D3D12CreateDevice", &hooked_SlD3D12CreateDevice, reinterpret_cast<void**>(&orig_SlD3D12CreateDevice));
+            MH_CreateHookApi(L"sl.interposer.dll", "CreateDXGIFactory2", &hooked_SlCreateDXGIFactory2, reinterpret_cast<void**>(&orig_SlCreateDXGIFactory2));
             MH_EnableHook(MH_ALL_HOOKS);
         }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
