@@ -37,6 +37,7 @@ typedef HRESULT(WINAPI* PFN_CreateCommandAllocator)(ID3D12Device*, D3D12_COMMAND
 typedef HRESULT(WINAPI* PFN_CreateCommandList)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateGraphicsPipelineState)(ID3D12Device*, const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CreateComputePipelineState)(ID3D12Device*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void**);
+typedef HRESULT(WINAPI* PFN_CreateCommittedResource)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
 typedef void(WINAPI* PFN_ExecuteCommandLists)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
 typedef HRESULT(WINAPI* PFN_CmdListClose)(ID3D12GraphicsCommandList*);
@@ -59,6 +60,7 @@ PFN_CreateCommandAllocator orig_CreateCommandAllocator = nullptr;
 PFN_CreateCommandList orig_CreateCommandList = nullptr;
 PFN_CreateGraphicsPipelineState orig_CreateGraphicsPipelineState = nullptr;
 PFN_CreateComputePipelineState orig_CreateComputePipelineState = nullptr;
+PFN_CreateCommittedResource orig_CreateCommittedResource = nullptr;
 PFN_ExecuteCommandLists orig_ExecuteCommandLists = nullptr;
 
 PFN_CmdListClose orig_CmdListClose = nullptr;
@@ -69,6 +71,9 @@ PFN_DrawIndexedInstanced orig_DrawIndexedInstanced = nullptr;
 PFN_Dispatch orig_Dispatch = nullptr;
 
 ID3D12Device* g_MainDevice = nullptr;
+ID3D12Resource* g_FallbackGpuBuffer = nullptr;
+D3D12_GPU_VIRTUAL_ADDRESS g_FallbackGpuVA = 0;
+
 bool g_DeviceVTableHooked = false;
 bool g_SlDeviceHooked = false;
 bool g_DxgiHooked = false;
@@ -76,6 +81,7 @@ bool g_SwapChainHooked = false;
 bool g_CommandListHooked = false;
 bool g_ReportedRemoval = false;
 uint64_t g_DroppedCount = 0;
+uint64_t g_NullGpuVaFixes = 0;
 std::wstring g_SpooferDir;
 
 std::mutex g_StateMutex;
@@ -104,6 +110,31 @@ void CheckDeviceAlive(const std::string& stage) {
         Log("[BINGO] Device removed right after " + stage + " -> Reason=" + HexHr(reason));
     }
 }
+void EnsureFallbackGpuBuffer() {
+    if (g_FallbackGpuVA != 0 || !g_MainDevice || !orig_CreateCommittedResource) return;
+
+    D3D12_HEAP_PROPERTIES heapProps = {};
+    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC resDesc = {};
+    resDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    resDesc.Width = 16ULL * 1024ULL * 1024ULL; // 16 MB scratch GPU buffer
+    resDesc.Height = 1;
+    resDesc.DepthOrArraySize = 1;
+    resDesc.MipLevels = 1;
+    resDesc.Format = DXGI_FORMAT_UNKNOWN;
+    resDesc.SampleDesc.Count = 1;
+    resDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    resDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    HRESULT hr = orig_CreateCommittedResource(g_MainDevice, &heapProps, D3D12_HEAP_FLAG_NONE, &resDesc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&g_FallbackGpuBuffer));
+    if (SUCCEEDED(hr) && g_FallbackGpuBuffer) {
+        g_FallbackGpuVA = g_FallbackGpuBuffer->GetGPUVirtualAddress();
+        Log("[INIT] Allocated 16MB Fallback GPU Buffer at VA=0x" + HexHr(static_cast<HRESULT>(g_FallbackGpuVA)));
+    }
+}
+
 LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     DWORD code = pEx->ExceptionRecord->ExceptionCode;
     if (code == 0x406D1388 || code == 0xE06D7363 || code == DBG_PRINTEXCEPTION_C || code == STATUS_BREAKPOINT) {
@@ -122,9 +153,20 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (modStr == "UNKNOWN") return EXCEPTION_CONTINUE_SEARCH;
 
     PCONTEXT ctx = pEx->ContextRecord;
+    // Fix 1: RE9 uninitialized shader HashMap lookup -> return NULL safely
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x16792b02) {
         ctx->Rax = 0;
         ctx->Rip += 29;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Fix 2: RE9 null ID3D12Resource* GetGPUVirtualAddress() -> return valid 16MB scratch GPU VA
+    if (code == 0xC0000005 && ctx->Rbx == 0 && offset == 0x0a4e0025) {
+        ctx->Rax = g_FallbackGpuVA;
+        ctx->Rip += 9;
+        g_NullGpuVaFixes++;
+        if (g_NullGpuVaFixes <= 10 || (g_NullGpuVaFixes % 250 == 0)) {
+            Log("[GUARD] Supplied Fallback GPU VA for null ID3D12Resource (#" + std::to_string(g_NullGpuVaFixes) + ")");
+        }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -173,13 +215,10 @@ HRESULT WINAPI hooked_SlDeviceQueryInterface(IUnknown* pThis, REFIID riid, void*
     }
     return hr;
 }
-
 HRESULT WINAPI hooked_GetBuffer(IDXGISwapChain* pSwap, UINT Buffer, REFIID riid, void** ppSurface) {
     HRESULT hr = orig_GetBuffer(pSwap, Buffer, riid, ppSurface);
     if (FAILED(hr)) {
-        Log("[DXGI] GetBuffer(Buf=" + std::to_string(Buffer) + ") failed (" + HexHr(hr) + ") -> Retrying Buf=0");
         hr = orig_GetBuffer(pSwap, 0, riid, ppSurface);
-        Log("[DXGI] GetBuffer(Buf=0) retry -> " + HexHr(hr));
     }
     return hr;
 }
@@ -193,6 +232,7 @@ HRESULT WINAPI hooked_ResizeBuffers(IDXGISwapChain* pSwap, UINT BufferCount, UIN
 
 HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
+    EnsureFallbackGpuBuffer();
     HRESULT hr = E_FAIL;
     if (pDesc) {
         DXGI_SWAP_CHAIN_DESC1 safeDesc = *pDesc;
@@ -206,12 +246,10 @@ HRESULT WINAPI hooked_CreateSwapChainForHwnd(IDXGIFactory2* pThis, IUnknown* pDe
     if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && !g_SwapChainHooked) {
         g_SwapChainHooked = true;
         void** scVt = *reinterpret_cast<void***>(*ppSwapChain);
-        // IDXGISwapChain VTable: 9 = GetBuffer, 13 = ResizeBuffers
         MH_CreateHook(scVt[9],  &hooked_GetBuffer, reinterpret_cast<void**>(&orig_GetBuffer));
         MH_CreateHook(scVt[13], &hooked_ResizeBuffers, reinterpret_cast<void**>(&orig_ResizeBuffers));
         MH_EnableHook(scVt[9]);
         MH_EnableHook(scVt[13]);
-        Log("[HOOK] Installed IDXGISwapChain GetBuffer & ResizeBuffers hooks");
     }
     return hr;
 }
@@ -233,6 +271,7 @@ void InstallRealSystemDxgiHooks() {
         pFac2->Release();
     }
 }
+
 HRESULT WINAPI hooked_CmdListClose(ID3D12GraphicsCommandList* pCmdList) {
     HRESULT hr = orig_CmdListClose(pCmdList);
     if (FAILED(hr)) {
@@ -403,6 +442,16 @@ HRESULT WINAPI hooked_CreateComputePipelineState(ID3D12Device* pThis, const D3D1
     return hr;
 }
 
+HRESULT WINAPI hooked_CreateCommittedResource(ID3D12Device* pThis, const D3D12_HEAP_PROPERTIES* pHeapProps, D3D12_HEAP_FLAGS HeapFlags,
+    const D3D12_RESOURCE_DESC* pDesc, D3D12_RESOURCE_STATES InitialState, const D3D12_CLEAR_VALUE* pClear, REFIID riid, void** ppRes) {
+    HRESULT hr = orig_CreateCommittedResource(pThis, pHeapProps, HeapFlags, pDesc, InitialState, pClear, riid, ppRes);
+    if (FAILED(hr) && pDesc) {
+        Log("[ERR] CreateCommittedResource failed! Dim=" + std::to_string(pDesc->Dimension) +
+            " Fmt=" + std::to_string(pDesc->Format) + " Flags=" + HexHr(pDesc->Flags) + " hr=" + HexHr(hr));
+    }
+    return hr;
+}
+
 D3D_FEATURE_LEVEL DetectNativeMaxFeatureLevel(IUnknown* pAdapter) {
     if (SUCCEEDED(orig_D3D12CreateDevice(pAdapter, D3D_FEATURE_LEVEL_12_1, __uuidof(ID3D12Device), nullptr))) return D3D_FEATURE_LEVEL_12_1;
     if (SUCCEEDED(orig_D3D12CreateDevice(pAdapter, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr))) return D3D_FEATURE_LEVEL_12_0;
@@ -433,8 +482,9 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 11), &hooked_CreateComputePipelineState, reinterpret_cast<void**>(&orig_CreateComputePipelineState));
         MH_CreateHook(*(vt + 12), &hooked_CreateCommandList, reinterpret_cast<void**>(&orig_CreateCommandList));
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
+        MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v1.2 SwapChain GetBuffer/ResizeBuffers + CmdList Guard");
+        Log("[HOOK] Installed v1.3 16MB Fallback GPU-VA + SwapChain/CmdList Suite");
     }
     return hr;
 }
@@ -461,7 +511,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v1.2 (SwapChain GetBuffer/ResizeBuffers + CmdList Guard) Attached ===");
+        Log("=== SpooferDLL v1.3 (Fallback GPU-VA + RE9/Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
