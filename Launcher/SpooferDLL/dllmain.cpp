@@ -84,6 +84,7 @@ bool g_ReportedRemoval = false;
 uint64_t g_DroppedCount = 0;
 uint64_t g_NullGpuVaFixes = 0;
 uint64_t g_HashBypassCount = 0;
+uint64_t g_SwapChainNullFixes = 0;
 uint64_t g_SuppressedD3DErrors = 0;
 std::wstring g_SpooferDir;
 
@@ -161,7 +162,7 @@ void EnsureFallbackResources() {
 
 void WINAPI hooked_Re9ReportD3DError(HRESULT hr, void* pObj, int category, const char* msg) {
     g_SuppressedD3DErrors++;
-    if (g_SuppressedD3DErrors <= 25) {
+    if (g_SuppressedD3DErrors <= 10) {
         std::string safeMsg = "unknown";
         if (msg && !IsBadStringPtrW(reinterpret_cast<LPCWSTR>(msg), 128)) {
             const wchar_t* wmsg = reinterpret_cast<const wchar_t*>(msg);
@@ -255,13 +256,20 @@ LONG CALLBACK CrashTracerHandler(PEXCEPTION_POINTERS pEx) {
     if (code == 0xC0000005 && ctx->R10 == 0 && offset == 0x053c8e73) {
         *reinterpret_cast<uint64_t*>(ctx->Rsp + 0x58) = 0;
         ctx->Rip = reinterpret_cast<uintptr_t>(hFaultMod) + 0x053c8e81;
-        Log("[GUARD] Bypassed null backbuffer AddRef at 0x053c8e73");
+        if (++g_SwapChainNullFixes <= 4) Log("[GUARD] Bypassed null backbuffer AddRef at 0x053c8e73");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // Fix 8: RE9 null RCX->Release() when SwapChain backbuffer entry is null (+0x05315448 -> +0x0531544e)
     if (code == 0xC0000005 && ctx->Rcx == 0 && offset == 0x05315448) {
         ctx->Rip += 6;
-        Log("[GUARD] Bypassed null backbuffer Release at 0x05315448");
+        if (++g_SwapChainNullFixes <= 4) Log("[GUARD] Bypassed null backbuffer Release at 0x05315448");
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // Fix 9: RE9 null R12->GetResource() (+0x000661d9 -> +0x000661e3)
+    if (code == 0xC0000005 && ctx->R12 == 0 && offset == 0x000661d9) {
+        ctx->Rax = 0;
+        ctx->Rip += 10;
+        if (++g_SwapChainNullFixes <= 6) Log("[GUARD] Bypassed null GetResource at 0x000661d9");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
@@ -571,7 +579,7 @@ HRESULT WINAPI hooked_D3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Mi
         MH_CreateHook(*(vt + 13), &hooked_CheckFeatureSupport, reinterpret_cast<void**>(&orig_CheckFeatureSupport));
         MH_CreateHook(*(vt + 27), &hooked_CreateCommittedResource, reinterpret_cast<void**>(&orig_CreateCommittedResource));
         MH_EnableHook(MH_ALL_HOOKS);
-        Log("[HOOK] Installed v2.9 Null-Backbuffer Release Bypass + D3D Error Suppressor");
+        Log("[HOOK] Installed v3.0 9-Fix RE9 Engine Bypass + Low-Overhead Loop");
     }
     return hr;
 }
@@ -598,7 +606,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_SpooferDir = dllPath.substr(0, dllPath.find_last_of(L"\\/"));
 
         AddVectoredExceptionHandler(1, CrashTracerHandler);
-        Log("=== SpooferDLL v2.9 (Null-Backbuffer Release Bypass + RE9/Jedi Suite) Attached ===");
+        Log("=== SpooferDLL v3.0 (9-Fix RE9 Engine Bypass + Jedi Suite) Attached ===");
 
         if (MH_Initialize() == MH_OK) {
             HMODULE hD3D12 = LoadLibraryW(L"d3d12.dll");
